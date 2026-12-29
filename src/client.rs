@@ -43,15 +43,6 @@ fn popup_line(out: &mut Vec<u8>, row: usize, col: usize, style: &[u8], line: &st
     out.extend_from_slice(b"\x1b[0m");
 }
 
-fn pad_display(text: &str, width: usize) -> String {
-    let mut out = truncate_to_width(text, width);
-    let w = str_width(&out);
-    if w < width {
-        out.push_str(&" ".repeat(width - w));
-    }
-    out
-}
-
 fn is_ctrl_t_token(tok: &[u8]) -> bool {
     tok.starts_with(b"\x1b[116;5") && tok.ends_with(b"u")
 }
@@ -788,58 +779,24 @@ impl Client {
             .map(|s| str_width(&s.name))
             .max()
             .unwrap_or(0);
-        let title = format!(" 会话列表 ({n}) ");
-        let hint = " ↑/↓/k/j 选择  Enter 切换  Esc 取消  d 分离 ";
-        let preferred = (max_name + 8).max(str_width(hint)).max(str_width(&title) + 2);
-        let max_w = self.cols.saturating_sub(4).max(8);
-        let w = preferred.min(max_w).max(8).min(self.cols);
+        let w = (max_name + 2).max(2).min(self.cols.max(2)).min(self.cols);
         let inner = w.saturating_sub(2);
-        let height = visible + 4;
-        let y0 = self.rows.saturating_sub(height) / 2 + 1;
         let x0 = self.cols.saturating_sub(w) / 2 + 1;
-
-        let title_style: &[u8] = b"\x1b[1;38;2;136;192;208;48;2;46;52;64m";
-        let border_style: &[u8] = b"\x1b[22;38;2;136;192;208;48;2;46;52;64m";
-        let item_style: &[u8] = b"\x1b[22;38;2;216;222;233;48;2;46;52;64m";
-        let active_style: &[u8] = b"\x1b[1;38;2;163;190;140;48;2;46;52;64m";
+        let y0 = self.rows.saturating_sub(visible) / 2 + 1;
+        let normal_style: &[u8] = b"\x1b[0;38;2;216;222;233m";
         let selected_style: &[u8] = b"\x1b[1;38;2;46;52;64;48;2;136;192;208m";
-        let hint_style: &[u8] = b"\x1b[22;38;2;129;161;193;48;2;46;52;64m";
-
-        let title_disp = truncate_to_width(&title, inner.saturating_sub(1));
-        let fill = inner.saturating_sub(1 + str_width(&title_disp));
-        let top = format!("┌─{}{}┐", title_disp, "─".repeat(fill));
-        popup_line(&mut out, y0, x0, title_style, &top);
 
         for i in 0..visible {
-            let idx = scroll + i;
-            let Some(sess) = self.sessions.get(idx) else { break };
-            let is_active = Some(sess.id) == self.active_id;
-            let is_selected = idx == selected;
-            let marker = if is_active { "●" } else { " " };
-            let name = truncate_to_width(&sess.name, inner.saturating_sub(3));
-            let content = pad_display(&format!(" {marker} {name}"), inner);
-            let line = format!("│{content}│");
-            let style = if is_selected {
-                selected_style
-            } else if is_active {
-                active_style
-            } else {
-                item_style
-            };
-            popup_line(&mut out, y0 + 1 + i, x0, style, &line);
+            let Some(sess) = self.sessions.get(scroll + i) else { break };
+            let name = truncate_to_width(&sess.name, inner);
+            let mut text = format!(" {name}");
+            let tw = str_width(&text);
+            if tw < w {
+                text.push_str(&" ".repeat(w - tw));
+            }
+            let style = if scroll + i == selected { selected_style } else { normal_style };
+            popup_line(&mut out, y0 + i, x0, style, &text);
         }
-        let sep = format!("├{}┤", "─".repeat(inner));
-        popup_line(&mut out, y0 + 1 + visible, x0, border_style, &sep);
-        let hint_content = pad_display(hint, inner);
-        popup_line(
-            &mut out,
-            y0 + 2 + visible,
-            x0,
-            hint_style,
-            &format!("│{hint_content}│"),
-        );
-        let bottom = format!("└{}┘", "─".repeat(inner));
-        popup_line(&mut out, y0 + 3 + visible, x0, border_style, &bottom);
         out.extend_from_slice(b"\x1b[0m");
         self.write_out(&out);
     }
