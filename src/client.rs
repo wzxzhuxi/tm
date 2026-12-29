@@ -140,6 +140,7 @@ pub struct Client {
     inbuf: Vec<u8>,
     input_mode: Option<InputMode>,
     tm_mode: TmMode,
+    pure_mode: bool,
     running: bool,
     replaying: bool,
     cleaned: bool,
@@ -151,8 +152,9 @@ pub struct Client {
 }
 
 impl Client {
-    fn new(sock: UnixStream) -> Self {
+    fn new(sock: UnixStream, pure_mode: bool) -> Self {
         let (rows, cols) = get_term_size();
+        let content_rows = if pure_mode { rows.max(1) } else { rows.saturating_sub(2).max(1) };
         Self {
             sock,
             rows,
@@ -161,11 +163,12 @@ impl Client {
             active_id: None,
             parser: OutputParser::new(),
             sgr: SGRState::new(),
-            vterm: VTerm::new(rows.saturating_sub(2).max(1), cols),
+            vterm: VTerm::new(content_rows, cols),
             sock_buf: Vec::new(),
             inbuf: Vec::new(),
             input_mode: None,
             tm_mode: TmMode::Normal,
+            pure_mode,
             running: true,
             replaying: false,
             cleaned: false,
@@ -178,7 +181,46 @@ impl Client {
     }
 
     fn term_rows(&self) -> usize {
-        self.rows.saturating_sub(2).max(1)
+        if self.pure_mode {
+            self.rows.max(1)
+        } else {
+            self.rows.saturating_sub(2).max(1)
+        }
+    }
+
+    fn send_resize(&mut self) {
+        let mut payload = Vec::with_capacity(9);
+        payload.extend_from_slice(&(self.rows as u32).to_be_bytes());
+        payload.extend_from_slice(&(self.cols as u32).to_be_bytes());
+        payload.push(u8::from(self.pure_mode));
+        self.send_msg(C_RESIZE, &payload);
+    }
+
+    fn set_pure_mode(&mut self, pure: bool) {
+        if self.pure_mode == pure {
+            return;
+        }
+        self.pure_mode = pure;
+        let (mut cur_r, mut cur_c) = self.vterm.cursor();
+        self.vterm.resize(self.term_rows(), self.cols);
+        cur_r = cur_r.min(self.term_rows().saturating_sub(1));
+        cur_c = cur_c.min(self.cols.saturating_sub(1));
+        let region = format!("\x1b[1;{}r", self.term_rows()).into_bytes();
+        let cup = format!("\x1b[{};{}H", cur_r + 1, cur_c + 1).into_bytes();
+        self.vterm.feed(&region);
+        self.vterm.feed(&cup);
+        let mut out = Vec::new();
+        out.extend_from_slice(&region);
+        if pure && self.rows >= 2 {
+            out.extend_from_slice(format!("\x1b[{};1H\x1b[2K", self.rows - 1).as_bytes());
+            out.extend_from_slice(format!("\x1b[{};1H\x1b[2K", self.rows).as_bytes());
+        }
+        out.extend_from_slice(&cup);
+        if !pure {
+            out.extend_from_slice(&self.draw_bar_bytes());
+        }
+        self.write_out(&out);
+        self.send_resize();
     }
 
     fn write_out(&mut self, data: &[u8]) {
@@ -229,6 +271,9 @@ impl Client {
     }
 
     fn draw_bar_bytes(&self) -> Vec<u8> {
+        if self.pure_mode {
+            return Vec::new();
+        }
         BarRenderer::render(
             self.rows,
             self.cols,
@@ -342,7 +387,7 @@ impl Client {
         cur_c = cur_c.min(self.cols.saturating_sub(1));
         let region = format!("\x1b[1;{}r", self.term_rows()).into_bytes();
         let cup = format!("\x1b[{};{}H", cur_r + 1, cur_c + 1).into_bytes();
-        let clear_old_bar = if old_rows < self.rows {
+        let clear_old_bar = if !self.pure_mode && old_rows < self.rows {
             format!("\x1b[{old_rows};1H\x1b[2K").into_bytes()
         } else {
             Vec::new()
@@ -355,10 +400,7 @@ impl Client {
         out.extend_from_slice(&cup);
         out.extend_from_slice(&self.draw_bar_bytes());
         self.write_out(&out);
-        let mut payload = Vec::with_capacity(8);
-        payload.extend_from_slice(&(self.rows as u32).to_be_bytes());
-        payload.extend_from_slice(&(self.cols as u32).to_be_bytes());
-        self.send_msg(C_RESIZE, &payload);
+        self.send_resize();
     }
 
     fn send_input(&mut self, data: &[u8]) {
@@ -579,6 +621,10 @@ impl Client {
                     self.tm_mode = TmMode::Normal;
                     self.switch_index((b - b'1') as usize);
                 },
+                b'z' => {
+                    self.tm_mode = TmMode::Normal;
+                    self.set_pure_mode(!self.pure_mode);
+                },
                 _ => {},
             },
             TmMode::Session => match b {
@@ -623,6 +669,9 @@ impl Client {
     }
 
     fn start_input_mode(&mut self) {
+        if self.pure_mode {
+            self.set_pure_mode(false);
+        }
         let original = self.active_name();
         self.input_mode = Some(InputMode {
             chars: String::new(),
@@ -952,7 +1001,7 @@ impl Client {
     }
 }
 
-pub fn run_client() -> i32 {
+pub fn run_client(initial_pure: bool) -> i32 {
     if unsafe { libc::isatty(0) } != 1 || unsafe { libc::isatty(1) } != 1 {
         eprintln!("tm 需要在终端中运行");
         return 1;
@@ -966,7 +1015,7 @@ pub fn run_client() -> i32 {
     };
     SIGNAL_WINCH.store(false, Ordering::SeqCst);
     SIGNAL_STOP.store(false, Ordering::SeqCst);
-    let mut client = Client::new(sock);
+    let mut client = Client::new(sock, initial_pure);
     if let Err(e) = client.setup_terminal() {
         eprintln!("tm: {e}");
         return 1;
@@ -981,6 +1030,9 @@ pub fn run_client() -> i32 {
     payload.extend_from_slice(&(client.cols as u32).to_be_bytes());
     payload.extend_from_slice(&cwd_bytes());
     client.send_msg(C_ATTACH, &payload);
+    if initial_pure {
+        client.send_resize();
+    }
     if client.running {
         client.run_loop();
     }

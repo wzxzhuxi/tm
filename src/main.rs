@@ -38,6 +38,7 @@ pub const S_TEXT: u32 = 105;
 pub const HELP: &str = "用法: tm [命令]
 
   tm              打开极简终端会话管理器
+  tm --pure       以纯净模式打开（隐藏底边栏）
   tm ls           列出会话
   tm kill <名称>  删除会话
   tm --help       显示帮助
@@ -46,7 +47,8 @@ pub const HELP: &str = "用法: tm [命令]
   Ctrl+T 后：
     n 新建会话    x 关闭会话    r 重命名会话
     h/Left/Up/k 上一个会话    l/Right/Down/j 下一个会话
-    1-9 切换会话    Esc 退出前缀
+    1-9 切换会话    z 切换纯净模式（隐藏底边栏）
+    Esc 退出前缀
 
   Ctrl+O 后：
     d 分离（会话保持后台运行）    r 重命名会话
@@ -359,7 +361,7 @@ pub fn cli_kill(name: &str) -> i32 {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let code = if args.len() <= 1 {
-        client::run_client()
+        client::run_client(false)
     } else {
         match args[1].as_str() {
             "--daemon" => daemon::run_daemon(),
@@ -369,7 +371,8 @@ fn main() {
             },
             "ls" => cli_list(),
             "kill" => cli_kill(args[2..].join(" ").trim()),
-            "attach" | "a" => client::run_client(),
+            "--pure" | "--clean" => client::run_client(true),
+            "attach" | "a" => client::run_client(false),
             other => {
                 eprintln!("未知命令: {other}\n");
                 eprint!("{HELP}");

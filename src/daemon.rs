@@ -107,6 +107,7 @@ struct DClient {
     active_id: Option<u32>,
     rows: usize,
     cols: usize,
+    pure: bool,
     closing: bool,
 }
 
@@ -125,6 +126,14 @@ enum Source {
     Listen,
     Client(RawFd),
     Session(u32),
+}
+
+fn content_rows(rows: usize, pure: bool) -> usize {
+    if pure {
+        rows.max(1)
+    } else {
+        rows.saturating_sub(2).max(1)
+    }
 }
 
 impl Daemon {
@@ -393,7 +402,11 @@ impl Daemon {
     }
 
     fn activate(&mut self, fd: RawFd, sid: u32, announce: bool) {
-        let Some((rows, cols)) = self.clients.get(&fd).map(|c| (c.rows, c.cols)) else { return };
+        let Some((rows, cols, pure)) =
+            self.clients.get(&fd).map(|c| (c.rows, c.cols, c.pure))
+        else {
+            return;
+        };
         let Some(snapshot) = self.sessions.get(&sid).map(|s| s.history.snapshot()) else {
             return;
         };
@@ -401,7 +414,7 @@ impl Daemon {
             client.active_id = Some(sid);
         }
         self.last_active = Some(sid);
-        self.resize_session(sid, rows.saturating_sub(2).max(1), cols);
+        self.resize_session(sid, content_rows(rows, pure), cols);
         let sessions_payload = if announce { Some(self.sessions_payload()) } else { None };
         if let Some(client) = self.clients.get_mut(&fd) {
             if let Some(payload) = sessions_payload {
@@ -466,13 +479,16 @@ impl Daemon {
             let fallback = self.fallback_session(sid);
             match fallback {
                 Some(fb) => {
-                    let (rows, cols) =
-                        self.clients.get(&fd).map(|c| (c.rows, c.cols)).unwrap_or((24, 80));
+                    let (rows, cols, pure) = self
+                        .clients
+                        .get(&fd)
+                        .map(|c| (c.rows, c.cols, c.pure))
+                        .unwrap_or((24, 80, false));
                     if let Some(c) = self.clients.get_mut(&fd) {
                         c.active_id = Some(fb);
                     }
                     self.last_active = Some(fb);
-                    self.resize_session(fb, rows.saturating_sub(2).max(1), cols);
+                    self.resize_session(fb, content_rows(rows, pure), cols);
                     let snapshot = self
                         .sessions
                         .get(&fb)
@@ -697,7 +713,7 @@ impl Daemon {
                     let _ = self.create_session(
                         "",
                         &cwd,
-                        rows.saturating_sub(2).max(1),
+                        content_rows(rows, false),
                         cols.max(2),
                     );
                 }
@@ -740,13 +756,15 @@ impl Daemon {
                 if payload.len() >= 8 {
                     let rows = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
                     let cols = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
+                    let pure = payload.get(8).copied().unwrap_or(0) != 0;
                     let active = self.clients.get(&fd).and_then(|c| c.active_id);
                     if let Some(client) = self.clients.get_mut(&fd) {
                         client.rows = rows;
                         client.cols = cols;
+                        client.pure = pure;
                     }
                     if let Some(sid) = active {
-                        self.resize_session(sid, rows.saturating_sub(2).max(1), cols);
+                        self.resize_session(sid, content_rows(rows, pure), cols);
                     }
                 }
             },
@@ -761,11 +779,11 @@ impl Daemon {
                 } else {
                     (String::new(), home_dir().to_string_lossy().into_owned())
                 };
-                let (rows, cols, old_active) = self
+                let (rows, cols, old_active, pure) = self
                     .clients
                     .get(&fd)
-                    .map(|c| (c.rows, c.cols, c.active_id))
-                    .unwrap_or((24, 80, None));
+                    .map(|c| (c.rows, c.cols, c.active_id, c.pure))
+                    .unwrap_or((24, 80, None, false));
                 let mut cwd = cwd;
                 if let Some(old_sid) = old_active {
                     if let Some(old) = self.sessions.get(&old_sid) {
@@ -779,7 +797,7 @@ impl Daemon {
                 if let Ok(sid) = self.create_session(
                     &name,
                     &cwd,
-                    rows.saturating_sub(2).max(1),
+                    content_rows(rows, pure),
                     cols.max(2),
                 ) {
                     self.queue_sessions_all();
@@ -870,6 +888,7 @@ impl Daemon {
                             active_id: None,
                             rows: 24,
                             cols: 80,
+                            pure: false,
                             closing: false,
                         },
                     );
