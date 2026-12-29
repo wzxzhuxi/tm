@@ -50,9 +50,9 @@ pub const HELP: &str = "用法: tm [命令]
     1-9 切换会话    z 切换纯净模式（隐藏底边栏）
     Esc 退出前缀
 
-  Ctrl+O 后：
-    d 分离（会话保持后台运行）    r 重命名会话
-    Left/Right 切换会话    Esc 退出前缀
+  Ctrl+O：弹出会话列表
+    ↑/↓/k/j 选择    Enter 切换    Esc 取消
+    d 分离（会话保持后台运行）    r 重命名当前会话
 
 底边栏只占用一行，不接管鼠标；普通按键、Alt 语音输入、
 Alacritty 原生搜索和 Kitty 图片协议均保持透传。

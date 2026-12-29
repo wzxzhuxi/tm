@@ -214,6 +214,7 @@ impl SGRState {
 
 pub struct OutputParser {
     pub pending: Vec<u8>,
+    pub alt_screen: bool,
 }
 
 impl Default for OutputParser {
@@ -224,7 +225,7 @@ impl Default for OutputParser {
 
 impl OutputParser {
     pub fn new() -> Self {
-        Self { pending: Vec::new() }
+        Self { pending: Vec::new(), alt_screen: false }
     }
 
     pub fn flush_pending(&mut self) -> Vec<u8> {
@@ -290,6 +291,7 @@ impl OutputParser {
     }
 
     fn csi(
+        &mut self,
         seq: &[u8],
         body: &[u8],
         fin: char,
@@ -298,6 +300,11 @@ impl OutputParser {
         sgr: &mut SGRState,
     ) -> Option<Vec<u8>> {
         let raw: String = body.iter().map(|&b| b as char).collect();
+        if matches!(fin, 'h' | 'l') && raw.starts_with('?') {
+            if raw[1..].split(';').any(|p| matches!(p, "1049" | "1047" | "47")) {
+                self.alt_screen = fin == 'h';
+            }
+        }
         if fin == 'm' && !raw.chars().any(|ch| "?><=!".contains(ch)) {
             sgr.apply(&raw);
             return Some(seq.to_vec());
@@ -377,7 +384,7 @@ impl OutputParser {
                     let seq = &buf[i..=k];
                     let body = &buf[i + 2..k];
                     let fin = buf[k] as char;
-                    if let Some(processed) = Self::csi(seq, body, fin, replay, rows, sgr) {
+                    if let Some(processed) = self.csi(seq, body, fin, replay, rows, sgr) {
                         out.extend_from_slice(&processed);
                     }
                     i = k + 1;
@@ -448,6 +455,7 @@ impl OutputParser {
                     i += 3;
                 },
                 0x63 => {
+                    self.alt_screen = false;
                     sgr.reset();
                     out.extend_from_slice(&buf[i..i + 2]);
                     out.extend_from_slice(format!("\x1b[1;{}r", rows.max(1)).as_bytes());

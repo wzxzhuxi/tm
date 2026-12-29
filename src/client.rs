@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::term::{BarRenderer, InputMode, OutputParser, SGRState};
+use crate::term::{str_width, truncate_to_width, BarRenderer, InputMode, OutputParser, SGRState};
 use crate::vterm::VTerm;
 use crate::*;
 
@@ -27,7 +27,29 @@ extern "C" fn on_stop(_: libc::c_int) {
 enum TmMode {
     Normal,
     Tab,
-    Session,
+}
+
+#[derive(Debug, Clone)]
+struct PopupState {
+    selected: usize,
+    scroll: usize,
+    used_alt: bool,
+}
+
+fn popup_line(out: &mut Vec<u8>, row: usize, col: usize, style: &[u8], line: &str) {
+    out.extend_from_slice(format!("\x1b[{row};{col}H").as_bytes());
+    out.extend_from_slice(style);
+    out.extend_from_slice(line.as_bytes());
+    out.extend_from_slice(b"\x1b[0m");
+}
+
+fn pad_display(text: &str, width: usize) -> String {
+    let mut out = truncate_to_width(text, width);
+    let w = str_width(&out);
+    if w < width {
+        out.push_str(&" ".repeat(width - w));
+    }
+    out
 }
 
 fn is_ctrl_t_token(tok: &[u8]) -> bool {
@@ -141,6 +163,8 @@ pub struct Client {
     input_mode: Option<InputMode>,
     tm_mode: TmMode,
     pure_mode: bool,
+    popup: Option<PopupState>,
+    popup_resized: bool,
     running: bool,
     replaying: bool,
     cleaned: bool,
@@ -169,6 +193,8 @@ impl Client {
             input_mode: None,
             tm_mode: TmMode::Normal,
             pure_mode,
+            popup: None,
+            popup_resized: false,
             running: true,
             replaying: false,
             cleaned: false,
@@ -378,6 +404,16 @@ impl Client {
         if new_rows == self.rows && new_cols == self.cols {
             return;
         }
+        if self.popup.is_some() {
+            self.rows = new_rows;
+            self.cols = new_cols;
+            self.vterm.resize(self.term_rows(), self.cols);
+            self.send_resize();
+            self.popup_resized = true;
+            self.adjust_popup_scroll();
+            self.draw_popup();
+            return;
+        }
         let old_rows = self.rows;
         self.rows = new_rows;
         self.cols = new_cols;
@@ -415,7 +451,9 @@ impl Client {
     }
 
     fn handle_stdin(&mut self, data: &[u8]) {
-        if self.input_mode.is_some() {
+        if self.popup.is_some() {
+            self.handle_popup_input(data);
+        } else if self.input_mode.is_some() {
             self.handle_input_mode(data);
         } else {
             self.inbuf.extend_from_slice(data);
@@ -470,8 +508,16 @@ impl Client {
                         continue;
                     }
                     if kind == 0x0f {
-                        self.tm_mode = TmMode::Session;
                         pos += 1;
+                        self.open_popup();
+                        if self.popup.is_some() {
+                            let rest = buf[pos..].to_vec();
+                            if !rest.is_empty() {
+                                self.handle_popup_input(&rest);
+                            }
+                            self.esc_deadline = None;
+                            return;
+                        }
                         self.esc_deadline = None;
                         continue;
                     }
@@ -491,20 +537,30 @@ impl Client {
                                 return;
                             }
                             let tok = buf[pos..end].to_vec();
+                            let mut opened_popup = false;
                             if is_ctrl_t_token(&tok) {
                                 self.tm_mode = TmMode::Tab;
                             } else if is_ctrl_o_token(&tok) {
-                                self.tm_mode = TmMode::Session;
+                                self.open_popup();
+                                opened_popup = true;
                             } else if !(Instant::now() < self.drop_responses_until
                                 && is_terminal_reply(&tok))
                             {
                                 self.send_input(&tok);
                             }
                             pos = end;
+                            if opened_popup && self.popup.is_some() {
+                                let rest = buf[pos..].to_vec();
+                                if !rest.is_empty() {
+                                    self.handle_popup_input(&rest);
+                                }
+                                self.esc_deadline = None;
+                                return;
+                            }
                         },
                     }
                 },
-                TmMode::Tab | TmMode::Session => {
+                TmMode::Tab => {
                     let b = buf[pos];
                     if b == 0x1b && pos + 1 >= buf.len() {
                         self.tm_mode = TmMode::Normal;
@@ -536,6 +592,14 @@ impl Client {
                         pos += 1;
                         self.handle_tm_mode_byte(b);
                     }
+                    if self.popup.is_some() {
+                        let rest = buf[pos..].to_vec();
+                        if !rest.is_empty() {
+                            self.handle_popup_input(&rest);
+                        }
+                        self.esc_deadline = None;
+                        return;
+                    }
                     if self.input_mode.is_some() {
                         let rest = buf[pos..].to_vec();
                         if !rest.is_empty() {
@@ -559,24 +623,10 @@ impl Client {
             return;
         }
         match tok {
-            b"\x1b[D" | b"\x1bOD" => {
-                self.switch_relative(-1);
-                if self.tm_mode == TmMode::Session {
-                    self.tm_mode = TmMode::Normal;
-                }
-            },
-            b"\x1b[C" | b"\x1bOC" => {
-                self.switch_relative(1);
-                if self.tm_mode == TmMode::Session {
-                    self.tm_mode = TmMode::Normal;
-                }
-            },
-            b"\x1b[A" | b"\x1bOA" if self.tm_mode == TmMode::Tab => {
-                self.switch_relative(-1);
-            },
-            b"\x1b[B" | b"\x1bOB" if self.tm_mode == TmMode::Tab => {
-                self.switch_relative(1);
-            },
+            b"\x1b[D" | b"\x1bOD" => self.switch_relative(-1),
+            b"\x1b[C" | b"\x1bOC" => self.switch_relative(1),
+            b"\x1b[A" | b"\x1bOA" => self.switch_relative(-1),
+            b"\x1b[B" | b"\x1bOB" => self.switch_relative(1),
             _ => {},
         }
     }
@@ -587,7 +637,8 @@ impl Client {
             return;
         }
         if b == 0x0f {
-            self.tm_mode = TmMode::Session;
+            self.tm_mode = TmMode::Normal;
+            self.open_popup();
             return;
         }
         if matches!(b, 0x03 | 0x0d | 0x0a) {
@@ -627,19 +678,6 @@ impl Client {
                 },
                 _ => {},
             },
-            TmMode::Session => match b {
-                b'd' => {
-                    self.tm_mode = TmMode::Normal;
-                    self.running = false;
-                },
-                b'r' => {
-                    self.tm_mode = TmMode::Normal;
-                    if self.active_id.is_some() {
-                        self.start_input_mode();
-                    }
-                },
-                _ => {},
-            },
             TmMode::Normal => {},
         }
     }
@@ -666,6 +704,290 @@ impl Client {
             return;
         }
         self.send_msg(C_SWITCH, &sid.to_be_bytes());
+    }
+
+    fn popup_visible_rows(&self) -> usize {
+        let n = self.sessions.len();
+        if n == 0 {
+            return 0;
+        }
+        n.min(self.rows.saturating_sub(6).max(1))
+    }
+
+    fn adjust_popup_scroll(&mut self) {
+        let n = self.sessions.len();
+        let visible = self.popup_visible_rows();
+        if let Some(popup) = self.popup.as_mut() {
+            if n == 0 {
+                popup.selected = 0;
+                popup.scroll = 0;
+                return;
+            }
+            if popup.selected >= n {
+                popup.selected = n - 1;
+            }
+            if visible == 0 {
+                popup.scroll = 0;
+                return;
+            }
+            if popup.selected < popup.scroll {
+                popup.scroll = popup.selected;
+            } else if popup.selected >= popup.scroll + visible {
+                popup.scroll = popup.selected + 1 - visible;
+            }
+            let max_scroll = n.saturating_sub(visible);
+            if popup.scroll > max_scroll {
+                popup.scroll = max_scroll;
+            }
+        }
+    }
+
+    fn open_popup(&mut self) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let selected = self
+            .sessions
+            .iter()
+            .position(|s| Some(s.id) == self.active_id)
+            .unwrap_or(0);
+        let used_alt = !self.parser.alt_screen;
+        self.popup = Some(PopupState { selected, scroll: 0, used_alt });
+        self.inbuf.clear();
+        self.esc_deadline = None;
+        self.adjust_popup_scroll();
+        if used_alt {
+            self.write_out(b"\x1b[?1049h\x1b[?25l");
+        } else {
+            self.write_out(b"\x1b[?25l");
+        }
+        self.draw_popup();
+    }
+
+    fn draw_popup(&mut self) {
+        if self.popup.is_none() {
+            return;
+        }
+        let n = self.sessions.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[H");
+        if n == 0 {
+            self.write_out(&out);
+            return;
+        }
+        let visible = self.popup_visible_rows();
+        let (selected, scroll) = {
+            let popup = self.popup.as_ref().unwrap();
+            (popup.selected, popup.scroll)
+        };
+        let max_name = self
+            .sessions
+            .iter()
+            .skip(scroll)
+            .take(visible)
+            .map(|s| str_width(&s.name))
+            .max()
+            .unwrap_or(0);
+        let title = format!(" 会话列表 ({n}) ");
+        let hint = " ↑/↓/k/j 选择  Enter 切换  Esc 取消  d 分离 ";
+        let preferred = (max_name + 8).max(str_width(hint)).max(str_width(&title) + 2);
+        let max_w = self.cols.saturating_sub(4).max(8);
+        let w = preferred.min(max_w).max(8).min(self.cols);
+        let inner = w.saturating_sub(2);
+        let height = visible + 4;
+        let y0 = self.rows.saturating_sub(height) / 2 + 1;
+        let x0 = self.cols.saturating_sub(w) / 2 + 1;
+
+        let title_style: &[u8] = b"\x1b[1;38;2;136;192;208;48;2;46;52;64m";
+        let border_style: &[u8] = b"\x1b[22;38;2;136;192;208;48;2;46;52;64m";
+        let item_style: &[u8] = b"\x1b[22;38;2;216;222;233;48;2;46;52;64m";
+        let active_style: &[u8] = b"\x1b[1;38;2;163;190;140;48;2;46;52;64m";
+        let selected_style: &[u8] = b"\x1b[1;38;2;46;52;64;48;2;136;192;208m";
+        let hint_style: &[u8] = b"\x1b[22;38;2;129;161;193;48;2;46;52;64m";
+
+        let title_disp = truncate_to_width(&title, inner.saturating_sub(1));
+        let fill = inner.saturating_sub(1 + str_width(&title_disp));
+        let top = format!("┌─{}{}┐", title_disp, "─".repeat(fill));
+        popup_line(&mut out, y0, x0, title_style, &top);
+
+        for i in 0..visible {
+            let idx = scroll + i;
+            let Some(sess) = self.sessions.get(idx) else { break };
+            let is_active = Some(sess.id) == self.active_id;
+            let is_selected = idx == selected;
+            let marker = if is_active { "●" } else { " " };
+            let name = truncate_to_width(&sess.name, inner.saturating_sub(3));
+            let content = pad_display(&format!(" {marker} {name}"), inner);
+            let line = format!("│{content}│");
+            let style = if is_selected {
+                selected_style
+            } else if is_active {
+                active_style
+            } else {
+                item_style
+            };
+            popup_line(&mut out, y0 + 1 + i, x0, style, &line);
+        }
+        let sep = format!("├{}┤", "─".repeat(inner));
+        popup_line(&mut out, y0 + 1 + visible, x0, border_style, &sep);
+        let hint_content = pad_display(hint, inner);
+        popup_line(
+            &mut out,
+            y0 + 2 + visible,
+            x0,
+            hint_style,
+            &format!("│{hint_content}│"),
+        );
+        let bottom = format!("└{}┘", "─".repeat(inner));
+        popup_line(&mut out, y0 + 3 + visible, x0, border_style, &bottom);
+        out.extend_from_slice(b"\x1b[0m");
+        self.write_out(&out);
+    }
+
+    fn move_popup_selection(&mut self, delta: isize) {
+        let n = self.sessions.len();
+        if n == 0 || self.popup.is_none() {
+            return;
+        }
+        if let Some(popup) = self.popup.as_mut() {
+            let len = n as isize;
+            popup.selected = (((popup.selected as isize + delta) % len + len) % len) as usize;
+        }
+        self.adjust_popup_scroll();
+        self.draw_popup();
+    }
+
+    fn set_popup_selection(&mut self, index: usize) {
+        if self.sessions.is_empty() || self.popup.is_none() {
+            return;
+        }
+        let n = self.sessions.len();
+        if let Some(popup) = self.popup.as_mut() {
+            popup.selected = index.min(n - 1);
+        }
+        self.adjust_popup_scroll();
+        self.draw_popup();
+    }
+
+    fn close_popup(&mut self, switch_to: Option<u32>) {
+        let Some(popup) = self.popup.take() else { return };
+        self.inbuf.clear();
+        self.esc_deadline = None;
+        let mut out = Vec::new();
+        if popup.used_alt {
+            out.extend_from_slice(b"\x1b[?1049l\x1b[?25h");
+            if self.popup_resized {
+                self.popup_resized = false;
+                let (mut cr, mut cc) = self.vterm.cursor();
+                cr = cr.min(self.term_rows().saturating_sub(1));
+                cc = cc.min(self.cols.saturating_sub(1));
+                let region = format!("\x1b[1;{}r", self.term_rows()).into_bytes();
+                let cup = format!("\x1b[{};{}H", cr + 1, cc + 1).into_bytes();
+                self.vterm.feed(&region);
+                self.vterm.feed(&cup);
+                out.extend_from_slice(&region);
+                out.extend_from_slice(&cup);
+                out.extend_from_slice(&self.draw_bar_bytes());
+            }
+        } else {
+            out.extend_from_slice(b"\x1b[?25h");
+            self.popup_resized = false;
+        }
+        self.write_out(&out);
+        if let Some(sid) = switch_to {
+            if Some(sid) != self.active_id {
+                self.send_msg(C_SWITCH, &sid.to_be_bytes());
+                return;
+            }
+        }
+        if !popup.used_alt {
+            if let Some(sid) = self.active_id {
+                self.send_msg(C_SWITCH, &sid.to_be_bytes());
+            }
+        }
+    }
+
+    fn handle_popup_input(&mut self, data: &[u8]) {
+        self.inbuf.extend_from_slice(data);
+        let buf = std::mem::take(&mut self.inbuf);
+        let mut pos = 0usize;
+        while pos < buf.len() && self.popup.is_some() {
+            let b = buf[pos];
+            if b == 0x1b {
+                if pos + 1 >= buf.len() {
+                    self.close_popup(None);
+                    return;
+                }
+                match parse_input_escape(&buf, pos, true) {
+                    Ok(len) => {
+                        let end = (pos + len).min(buf.len());
+                        let tok = &buf[pos..end];
+                        if tok == b"\x1b" || is_ctrl_o_token(tok) {
+                            self.close_popup(None);
+                            return;
+                        }
+                        match tok {
+                            b"\x1b[A" | b"\x1bOA" | b"\x1b[D" | b"\x1bOD" => {
+                                self.move_popup_selection(-1)
+                            },
+                            b"\x1b[B" | b"\x1bOB" | b"\x1b[C" | b"\x1bOC" => {
+                                self.move_popup_selection(1)
+                            },
+                            b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" => self.set_popup_selection(0),
+                            b"\x1b[F" | b"\x1bOF" | b"\x1b[4~" => {
+                                let last = self.sessions.len().saturating_sub(1);
+                                self.set_popup_selection(last);
+                            },
+                            _ => {},
+                        }
+                        pos = end;
+                    },
+                    Err(()) => {
+                        self.inbuf = buf[pos..].to_vec();
+                        return;
+                    },
+                }
+            } else {
+                pos += 1;
+                match b {
+                    0x0d | 0x0a => {
+                        let sid = self
+                            .popup
+                            .as_ref()
+                            .and_then(|p| self.sessions.get(p.selected))
+                            .map(|s| s.id);
+                        self.close_popup(sid);
+                        return;
+                    },
+                    0x03 | 0x0f => {
+                        self.close_popup(None);
+                        return;
+                    },
+                    0x0e => self.move_popup_selection(1),
+                    0x10 => self.move_popup_selection(-1),
+                    b'j' | b'J' => self.move_popup_selection(1),
+                    b'k' | b'K' => self.move_popup_selection(-1),
+                    b'g' => self.set_popup_selection(0),
+                    b'G' => {
+                        let last = self.sessions.len().saturating_sub(1);
+                        self.set_popup_selection(last);
+                    },
+                    b'd' => {
+                        self.close_popup(None);
+                        self.running = false;
+                        return;
+                    },
+                    b'r' => {
+                        self.close_popup(None);
+                        if self.active_id.is_some() {
+                            self.start_input_mode();
+                        }
+                        return;
+                    },
+                    _ => {},
+                }
+            }
+        }
     }
 
     fn start_input_mode(&mut self) {
@@ -916,7 +1238,8 @@ impl Client {
         let detach = pack_msg(C_DETACH, &[]);
         let _ = self.sock.write(&detach);
         let _ = self.sock.shutdown(std::net::Shutdown::Both);
-        let seq = format!("\x1b[0m\x1b[?25h\x1b[r\x1b[{};1H\r\n", self.rows);
+        let alt_leave = if self.popup.is_some() { "\x1b[?1049l" } else { "" };
+        let seq = format!("{alt_leave}\x1b[0m\x1b[?25h\x1b[r\x1b[{};1H\r\n", self.rows);
         let _ = write_all_fd(1, seq.as_bytes());
         if let Some(orig) = self.orig_termios.take() {
             unsafe {
@@ -953,6 +1276,31 @@ impl Client {
                 } else {
                     timeout = timeout.min(deadline.duration_since(now).as_millis().max(1) as i32);
                 }
+            }
+
+            if self.popup.is_some() {
+                let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+                let r = unsafe { libc::poll(&mut pfd, 1, timeout) };
+                if r < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    self.running = false;
+                    break;
+                }
+                if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    let mut buf = [0u8; 65536];
+                    let n = unsafe {
+                        libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    if n <= 0 {
+                        self.running = false;
+                        break;
+                    }
+                    self.handle_stdin(&buf[..n as usize]);
+                }
+                continue;
             }
 
             let mut pfds = [
