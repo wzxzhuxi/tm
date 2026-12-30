@@ -252,8 +252,11 @@ impl Daemon {
         cmd.current_dir(&actual_cwd)
             .env("PWD", &actual_cwd)
             .env("TM_SESSION", &name)
-            .env("TM_SESSION_ID", sid.to_string())
-            .stdin(Stdio::from(stdin_file))
+            .env("TM_SESSION_ID", sid.to_string());
+        if let Some(inst) = instance_key() {
+            cmd.env("TM_INSTANCE_ID", inst);
+        }
+        cmd.stdin(Stdio::from(stdin_file))
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(slave_file));
         unsafe {
@@ -470,6 +473,7 @@ impl Daemon {
 
     fn remove_session(&mut self, sid: u32, kill_process: bool) {
         let Some(sess) = self.sessions.remove(&sid) else { return };
+        let _ = fs::remove_file(state_dir().join(state_file_name(sid)));
         self.order.retain(|s| *s != sid);
         unsafe {
             libc::close(sess.master);
@@ -661,6 +665,7 @@ impl Daemon {
     }
 
     fn on_client_read(&mut self, fd: RawFd) {
+        let mut eof = false;
         loop {
             let res = {
                 let Some(client) = self.clients.get_mut(&fd) else { return };
@@ -669,8 +674,8 @@ impl Daemon {
             };
             match res {
                 Ok((0, _)) => {
-                    self.remove_client(fd);
-                    return;
+                    eof = true;
+                    break;
                 },
                 Ok((n, tmp)) => {
                     if let Some(client) = self.clients.get_mut(&fd) {
@@ -680,8 +685,8 @@ impl Daemon {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
-                    self.remove_client(fd);
-                    return;
+                    eof = true;
+                    break;
                 },
             }
         }
@@ -715,6 +720,9 @@ impl Daemon {
             if !self.clients.contains_key(&fd) {
                 return;
             }
+        }
+        if eof && self.clients.contains_key(&fd) {
+            self.remove_client(fd);
         }
     }
 
@@ -849,6 +857,13 @@ impl Daemon {
                         self.queue_sessions_all();
                     }
                 }
+            },
+            C_SHUTDOWN => {
+                let sids: Vec<u32> = self.order.clone();
+                for sid in sids {
+                    self.remove_session(sid, true);
+                }
+                self.remove_client(fd);
             },
             C_DETACH => {
                 self.remove_client(fd);
@@ -1018,7 +1033,7 @@ impl Daemon {
 pub fn run_daemon() -> i32 {
     let _ = fs::create_dir_all(cache_dir());
     let _ = fs::create_dir_all(runtime_dir());
-    let lock_path = cache_dir().join("daemon.lock");
+    let lock_path = lock_path();
     let lock_file = match OpenOptions::new()
         .read(true)
         .write(true)

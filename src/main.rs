@@ -28,6 +28,7 @@ pub const C_RENAME: u32 = 7;
 pub const C_DETACH: u32 = 8;
 pub const C_LIST: u32 = 9;
 pub const C_KILL_NAME: u32 = 10;
+pub const C_SHUTDOWN: u32 = 11;
 
 pub const S_SESSIONS: u32 = 100;
 pub const S_HISTORY: u32 = 101;
@@ -79,15 +80,53 @@ pub fn runtime_dir() -> PathBuf {
         .unwrap_or_else(|| home_dir().join(".cache/tm"))
 }
 
+pub fn instance_key() -> Option<String> {
+    let raw = env::var("TM_INSTANCE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var("ALACRITTY_WINDOW_ID").ok().filter(|s| !s.is_empty()))?;
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+pub fn instance_suffix() -> String {
+    instance_key().map(|k| format!("-{k}")).unwrap_or_default()
+}
+
+pub fn state_dir() -> PathBuf {
+    env::var_os("TM_STATE_DIR")
+        .or_else(|| env::var_os("XDG_RUNTIME_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+pub fn state_file_name(sid: u32) -> String {
+    match instance_key() {
+        Some(key) => format!("tm-shell-{key}-{sid}.state"),
+        None => format!("tm-shell-{sid}.state"),
+    }
+}
+
 pub fn sock_path() -> PathBuf {
     if let Some(path) = env::var_os("TM_SOCKET") {
         return PathBuf::from(path);
     }
-    runtime_dir().join("tm.sock")
+    runtime_dir().join(format!("tm{}.sock", instance_suffix()))
 }
 
 pub fn cache_dir() -> PathBuf {
     home_dir().join(".cache/tm")
+}
+
+pub fn log_path() -> PathBuf {
+    cache_dir().join(format!("daemon{}.log", instance_suffix()))
+}
+
+pub fn lock_path() -> PathBuf {
+    cache_dir().join(format!("daemon{}.lock", instance_suffix()))
 }
 
 pub fn history_limit() -> usize {
@@ -162,7 +201,7 @@ pub fn describe_pgid(pgid: i32) -> String {
 pub fn log_daemon(msg: &str) {
     let dir = cache_dir();
     let _ = fs::create_dir_all(&dir);
-    let log_path = dir.join("daemon.log");
+    let log_path = log_path();
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -320,7 +359,7 @@ pub fn try_connect() -> Option<UnixStream> {
 
 pub fn start_daemon() {
     let _ = fs::create_dir_all(cache_dir());
-    let log_path = cache_dir().join("daemon.log");
+    let log_path = log_path();
     let logf = match OpenOptions::new().create(true).append(true).open(&log_path) {
         Ok(f) => f,
         Err(_) => return,

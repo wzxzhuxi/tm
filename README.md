@@ -4,7 +4,8 @@
 
 ## 功能
 
-- 持久终端会话：分离或关闭终端后，会话仍在后台运行
+- 每个终端窗口独立实例：通过 Alacritty 窗口 ID 隔离守护进程、socket 与会话列表
+- 持久终端会话：分离或关闭终端后，会话仍在后台运行（同一终端窗口重新进入可恢复）
 - 默认纯净模式：启动时隐藏底边栏，终端内容占满整个窗口
 - 极简单行底边栏：需要时用 `Ctrl+T z` 切换显示，或使用 `tm --bar` 启动；只显示会话标签，当前会话高亮，紧贴终端最底部
 - 会话切换、新建、重命名、关闭、分离
@@ -23,11 +24,11 @@
 - `src/term.rs`：SGR 状态跟踪、输出过滤、宽度计算、底边栏渲染
 - `src/vterm.rs`：`libvterm` FFI 封装（跟踪光标位置与尺寸）
 
-守护进程在首次运行时自动启动：
+每个终端窗口拥有独立的守护进程、socket、锁文件和日志；关闭窗口时会结束该实例的会话并清理 socket。实例 ID 优先取 `TM_INSTANCE`，否则取 Alacritty 的 `ALACRITTY_WINDOW_ID`。
 
-- Unix socket：`$XDG_RUNTIME_DIR/tm.sock`
-- 缓存与日志：`~/.cache/tm/`
-- shell 缓冲区状态文件：`$TM_STATE_DIR` 或 `$XDG_RUNTIME_DIR`
+- Unix socket：`$XDG_RUNTIME_DIR/tm-<实例ID>.sock`（无实例 ID 时为 `tm.sock`）
+- 缓存与日志：`~/.cache/tm/daemon-<实例ID>.log`、`daemon-<实例ID>.lock`
+- shell 缓冲区状态文件：`$TM_STATE_DIR` 或 `$XDG_RUNTIME_DIR` 下的 `tm-shell-<实例ID>-<会话ID>.state`
 
 ## 依赖
 
@@ -136,14 +137,15 @@ alacritty -e tm
 | `TM_SOCKET` | 覆盖默认 Unix socket 路径 |
 | `TM_STATE_DIR` | 覆盖 shell 缓冲区状态文件目录 |
 | `SHELL` | 新会话使用的 shell，默认 `/bin/zsh` |
-| `ALACRITTY_WINDOW_ID` | 在 Alacritty 中运行时用于维护窗口到当前会话状态文件的链接 |
+| `TM_INSTANCE` | 自定义实例 ID，用于隔离 socket 与会话；优先级高于 `ALACRITTY_WINDOW_ID` |
+| `ALACRITTY_WINDOW_ID` | 在 Alacritty 中运行时作为默认实例 ID，并用于维护窗口到当前会话状态文件的链接 |
 
 ## 与 Alacritty / zsh 的配合
 
 `tm` 本身可以独立工作。若使用魔改版 Alacritty 和 zsh 状态钩子：
 
-- zsh 将当前输入缓冲区与光标写入状态文件
-- `tm` 客户端在窗口状态路径上维护符号链接，指向当前活动会话的 `tm-shell-<会话ID>.state`
+- zsh 将当前输入缓冲区与光标写入状态文件 `tm-shell-<实例ID>-<会话ID>.state`
+- `tm` 客户端在窗口状态路径上维护符号链接，指向当前活动会话的状态文件
 - 在 Alacritty Vi 模式中编辑并退出时，修改后的输入行会同步回对应 shell 的缓冲区
 
 不使用 Alacritty/zsh 集成时，`tm` 仍可正常提供全部终端会话管理功能。

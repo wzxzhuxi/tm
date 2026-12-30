@@ -151,6 +151,7 @@ pub struct Client {
     popup: Option<PopupState>,
     popup_resized: bool,
     skip_history_once: bool,
+    exit_on_signal: bool,
     running: bool,
     replaying: bool,
     cleaned: bool,
@@ -182,6 +183,7 @@ impl Client {
             popup: None,
             popup_resized: false,
             skip_history_once: false,
+            exit_on_signal: false,
             running: true,
             replaying: false,
             cleaned: false,
@@ -304,12 +306,9 @@ impl Client {
 
     fn update_shell_state_link(&mut self, sid: u32) {
         let Some(window_id) = env::var_os("ALACRITTY_WINDOW_ID") else { return };
-        let runtime = env::var_os("TM_STATE_DIR")
-            .or_else(|| env::var_os("XDG_RUNTIME_DIR"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let runtime = state_dir();
         let link = runtime.join(format!("alacritty-zsh-{}.state", window_id.to_string_lossy()));
-        let target = format!("tm-shell-{sid}.state");
+        let target = state_file_name(sid);
         let tmp = runtime.join(format!(
             "alacritty-zsh-{}.state.tm-{}.tmp",
             window_id.to_string_lossy(),
@@ -1225,8 +1224,8 @@ impl Client {
         }
         self.cleaned = true;
         self.clear_shell_state_link();
-        let detach = pack_msg(C_DETACH, &[]);
-        let _ = self.sock.write(&detach);
+        let mtype = if self.exit_on_signal { C_SHUTDOWN } else { C_DETACH };
+        self.send_msg(mtype, &[]);
         let _ = self.sock.shutdown(std::net::Shutdown::Both);
         let alt_leave = if self.popup.is_some() { "\x1b[?1049l" } else { "" };
         let seq = format!("{alt_leave}\x1b[0m\x1b[?25h\x1b[r\x1b[{};1H\r\n", self.rows);
@@ -1250,6 +1249,7 @@ impl Client {
                 break;
             }
             if SIGNAL_STOP.swap(false, Ordering::SeqCst) {
+                self.exit_on_signal = true;
                 self.running = false;
                 break;
             }
