@@ -149,6 +149,12 @@ fn describe_process(sess: &Session) -> String {
     describe_pgid(pgid)
 }
 
+fn describe_path(sess: &Session) -> String {
+    fs::read_link(format!("/proc/{}/cwd", sess.pid))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 impl Daemon {
     fn next_name(&self) -> String {
         let mut n = 1u32;
@@ -328,11 +334,14 @@ impl Daemon {
         paint_sessions(&list)
     }
 
-    fn session_proc_payload(&self) -> Vec<u8> {
+    fn session_info_payload<F>(&self, f: F) -> Vec<u8>
+    where
+        F: Fn(&Session) -> String,
+    {
         let list: Vec<(u32, String)> = self
             .order
             .iter()
-            .filter_map(|sid| self.sessions.get(sid).map(|s| (*sid, describe_process(s))))
+            .filter_map(|sid| self.sessions.get(sid).map(|s| (*sid, f(s))))
             .collect();
         let mut out = Vec::new();
         out.extend_from_slice(&(list.len() as u32).to_be_bytes());
@@ -875,10 +884,12 @@ impl Daemon {
             },
             C_LIST => {
                 let payload = self.sessions_payload();
-                let proc_payload = self.session_proc_payload();
+                let proc_payload = self.session_info_payload(describe_process);
+                let path_payload = self.session_info_payload(describe_path);
                 if let Some(client) = self.clients.get_mut(&fd) {
                     client.outq.push_back(pack_msg(S_SESSIONS, &payload));
                     client.outq.push_back(pack_msg(S_PROCESS, &proc_payload));
+                    client.outq.push_back(pack_msg(S_PATH, &path_payload));
                     client.closing = true;
                 }
                 self.flush_client(fd);

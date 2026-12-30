@@ -723,15 +723,34 @@ impl Client {
         let visible_sessions = &self.sessions[scroll.min(n)..(scroll + visible).min(n)];
         let max_name = visible_sessions.iter().map(|s| str_width(&s.name)).max().unwrap_or(0);
         let max_proc = visible_sessions.iter().map(|s| str_width(&s.proc)).max().unwrap_or(0);
+        let max_path = visible_sessions
+            .iter()
+            .map(|s| str_width(&display_path(&s.path)))
+            .max()
+            .unwrap_or(0);
         let has_proc = max_proc > 0;
+        let has_path = max_path > 0;
         let max_total = self.cols.max(2);
-        let desired = 1 + max_name + if has_proc { 2 + max_proc } else { 0 };
+        let desired = 1
+            + max_name
+            + if has_path { 2 + max_path } else { 0 }
+            + if has_proc { 2 + max_proc } else { 0 };
         let w = desired.min(max_total).max(2);
         let name_col = max_name.min(w.saturating_sub(1));
-        let proc_avail = if has_proc { w.saturating_sub(1 + name_col + 2) } else { 0 };
+        let mut remaining = w.saturating_sub(1 + name_col);
+        let path_avail = if has_path && remaining >= 3 {
+            let take = max_path.min(remaining - 2);
+            remaining -= 2 + take;
+            take
+        } else {
+            0
+        };
+        let proc_avail =
+            if has_proc && remaining >= 3 { max_proc.min(remaining - 2) } else { 0 };
         let x0 = self.cols.saturating_sub(w) / 2 + 1;
         let y0 = self.rows.saturating_sub(visible) / 2 + 1;
         let name_style: &[u8] = b"\x1b[0;38;2;216;222;233m";
+        let path_style: &[u8] = b"\x1b[0;38;2;163;190;140m";
         let proc_style: &[u8] = b"\x1b[0;38;2;129;161;193m";
         let selected_style: &[u8] = b"\x1b[1;38;2;46;52;64;48;2;136;192;208m";
 
@@ -742,6 +761,16 @@ impl Client {
             let npw = str_width(&name_part);
             if npw < 1 + name_col {
                 name_part.push_str(&" ".repeat(1 + name_col - npw));
+            }
+            let mut path_part = String::new();
+            if path_avail > 0 {
+                let path_text = truncate_left_to_width(&display_path(&sess.path), path_avail);
+                path_part.push_str("  ");
+                path_part.push_str(&path_text);
+                let pw = 2 + str_width(&path_text);
+                if pw < 2 + path_avail {
+                    path_part.push_str(&" ".repeat(2 + path_avail - pw));
+                }
             }
             let mut proc_part = String::new();
             if proc_avail > 0 {
@@ -754,6 +783,7 @@ impl Client {
                 }
             }
             let mut row = name_part.clone();
+            row.push_str(&path_part);
             row.push_str(&proc_part);
             let rw = str_width(&row);
             if rw < w {
@@ -766,9 +796,15 @@ impl Client {
             } else {
                 out.extend_from_slice(name_style);
                 out.extend_from_slice(name_part.as_bytes());
+                if !path_part.is_empty() {
+                    out.extend_from_slice(path_style);
+                    out.extend_from_slice(path_part.as_bytes());
+                }
                 out.extend_from_slice(proc_style);
                 out.extend_from_slice(proc_part.as_bytes());
-                let used = str_width(&name_part) + str_width(&proc_part);
+                let used = str_width(&name_part)
+                    + str_width(&path_part)
+                    + str_width(&proc_part);
                 if used < w {
                     out.extend_from_slice(b" ".repeat(w - used).as_slice());
                 }
@@ -1370,6 +1406,35 @@ fn peer_pid(sock: &UnixStream) -> Option<i32> {
     }
 }
 
+fn display_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let home = home.to_string_lossy();
+        if path == home.as_ref() {
+            return "~".to_owned();
+        }
+        if let Some(rest) = path.strip_prefix(home.as_ref()).and_then(|r| r.strip_prefix('/')) {
+            return format!("~/{rest}");
+        }
+    }
+    path.to_owned()
+}
+
+fn truncate_left_to_width(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if str_width(s) <= width {
+        return s.to_owned();
+    }
+    if width == 1 {
+        return "…".to_owned();
+    }
+    format!("…{}", fit_suffix(s, width - 1))
+}
+
 fn fallback_proc_map(daemon_pid: i32, sessions: &[SessionInfo]) -> HashMap<u32, String> {
     let mut map = HashMap::new();
     let Ok(entries) = fs::read_dir("/proc") else { return map };
@@ -1407,17 +1472,24 @@ fn refresh_session_info() -> Option<Vec<SessionInfo>> {
     sock.write_all(&pack_msg(C_LIST, &[])).ok()?;
     let mut sessions: Option<Vec<SessionInfo>> = None;
     let mut procs = None;
+    let mut paths = None;
     loop {
         match recv_frame_blocking(&mut sock) {
             Ok((S_SESSIONS, payload)) => {
                 sessions = Some(parse_sessions(&payload));
-                if procs.is_some() {
+                if procs.is_some() && paths.is_some() {
                     break;
                 }
             },
             Ok((S_PROCESS, payload)) => {
-                procs = Some(parse_proc_info(&payload));
-                if sessions.is_some() {
+                procs = Some(parse_info_map(&payload));
+                if sessions.is_some() && paths.is_some() {
+                    break;
+                }
+            },
+            Ok((S_PATH, payload)) => {
+                paths = Some(parse_info_map(&payload));
+                if sessions.is_some() && procs.is_some() {
                     break;
                 }
             },
@@ -1430,6 +1502,13 @@ fn refresh_session_info() -> Option<Vec<SessionInfo>> {
         for s in &mut list {
             if let Some(proc) = map.get(&s.id) {
                 s.proc = proc.clone();
+            }
+        }
+    }
+    if let Some(map) = paths {
+        for s in &mut list {
+            if let Some(path) = map.get(&s.id) {
+                s.path = path.clone();
             }
         }
     }

@@ -36,6 +36,7 @@ pub const S_EXIT: u32 = 103;
 pub const S_ERROR: u32 = 104;
 pub const S_TEXT: u32 = 105;
 pub const S_PROCESS: u32 = 106;
+pub const S_PATH: u32 = 107;
 
 pub const HELP: &str = "用法: tm [命令]
 
@@ -64,6 +65,7 @@ pub struct SessionInfo {
     pub id: u32,
     pub name: String,
     pub proc: String,
+    pub path: String,
 }
 
 pub fn home_dir() -> PathBuf {
@@ -269,12 +271,12 @@ pub fn parse_sessions(payload: &[u8]) -> Vec<SessionInfo> {
         }
         let name = String::from_utf8_lossy(&payload[pos..pos + nlen]).into_owned();
         pos += nlen;
-        out.push(SessionInfo { id: sid, name, proc: String::new() });
+        out.push(SessionInfo { id: sid, name, proc: String::new(), path: String::new() });
     }
     out
 }
 
-pub fn parse_proc_info(payload: &[u8]) -> HashMap<u32, String> {
+pub fn parse_info_map(payload: &[u8]) -> HashMap<u32, String> {
     let mut map = HashMap::new();
     if payload.len() < 4 {
         return map;
