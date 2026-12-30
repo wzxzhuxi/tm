@@ -130,7 +130,7 @@ enum Source {
 
 fn content_rows(rows: usize, pure: bool) -> usize {
     if pure {
-        rows.max(1)
+        rows.saturating_sub(1).max(1)
     } else {
         rows.saturating_sub(2).max(1)
     }

@@ -169,7 +169,7 @@ pub struct Client {
 impl Client {
     fn new(sock: UnixStream, pure_mode: bool) -> Self {
         let (rows, cols) = get_term_size();
-        let content_rows = if pure_mode { rows.max(1) } else { rows.saturating_sub(2).max(1) };
+        let content_rows = if pure_mode { rows.saturating_sub(1).max(1) } else { rows.saturating_sub(2).max(1) };
         Self {
             sock,
             rows,
@@ -199,7 +199,7 @@ impl Client {
 
     fn term_rows(&self) -> usize {
         if self.pure_mode {
-            self.rows.max(1)
+            self.rows.saturating_sub(1).max(1)
         } else {
             self.rows.saturating_sub(2).max(1)
         }
