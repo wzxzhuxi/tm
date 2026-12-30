@@ -1,235 +1,499 @@
+use std::borrow::Cow;
+
 use unicode_width::UnicodeWidthChar;
 
-use crate::SessionInfo;
-
-#[derive(Debug, Clone)]
-pub enum Color {
-    Idx(u8),
-    Rgb(u8, u8, u8),
+#[derive(Clone, Copy)]
+struct SavedCursor {
+    row: usize,
+    col: usize,
+    wrap: bool,
+    autowrap: bool,
+    origin: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct SGRState {
-    bold: bool,
-    dim: bool,
-    italic: bool,
-    underline: bool,
-    blink: bool,
-    reverse: bool,
-    conceal: bool,
-    strike: bool,
-    fg: Option<Color>,
-    bg: Option<Color>,
+struct CursorTracker {
+    rows: usize,
+    cols: usize,
+    row: usize,
+    col: usize,
+    wrap: bool,
+    autowrap: bool,
+    origin: bool,
+    scroll_top: usize,
+    scroll_bottom: usize,
+    saved: SavedCursor,
+    alt: bool,
+    alt_saved: SavedCursor,
+    pending_utf8: Vec<u8>,
 }
 
-impl Default for SGRState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SGRState {
-    pub fn new() -> Self {
+impl CursorTracker {
+    fn new(rows: usize, cols: usize) -> Self {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        let default_saved = SavedCursor {
+            row: 0,
+            col: 0,
+            wrap: false,
+            autowrap: true,
+            origin: false,
+        };
         Self {
-            bold: false,
-            dim: false,
-            italic: false,
-            underline: false,
-            blink: false,
-            reverse: false,
-            conceal: false,
-            strike: false,
-            fg: None,
-            bg: None,
+            rows,
+            cols,
+            row: 0,
+            col: 0,
+            wrap: false,
+            autowrap: true,
+            origin: false,
+            scroll_top: 0,
+            scroll_bottom: rows - 1,
+            saved: default_saved,
+            alt: false,
+            alt_saved: default_saved,
+            pending_utf8: Vec::new(),
         }
     }
 
-    pub fn reset(&mut self) {
-        self.bold = false;
-        self.dim = false;
-        self.italic = false;
-        self.underline = false;
-        self.blink = false;
-        self.reverse = false;
-        self.conceal = false;
-        self.strike = false;
-        self.fg = None;
-        self.bg = None;
+    fn snapshot(&self) -> SavedCursor {
+        SavedCursor {
+            row: self.row,
+            col: self.col,
+            wrap: self.wrap,
+            autowrap: self.autowrap,
+            origin: self.origin,
+        }
     }
 
-    fn parse_params(raw: &str) -> Option<Vec<i32>> {
-        if raw.is_empty() {
-            return Some(vec![0]);
+    fn restore(&mut self, s: SavedCursor) {
+        self.row = s.row.min(self.rows - 1);
+        self.col = s.col.min(self.cols - 1);
+        self.wrap = s.wrap;
+        self.autowrap = s.autowrap;
+        self.origin = s.origin;
+    }
+
+    fn reset(&mut self, rows: usize) {
+        self.rows = rows.max(1);
+        self.row = 0;
+        self.col = 0;
+        self.wrap = false;
+        self.autowrap = true;
+        self.origin = false;
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.saved =
+            SavedCursor { row: 0, col: 0, wrap: false, autowrap: true, origin: false };
+        self.alt = false;
+        self.pending_utf8.clear();
+    }
+
+    fn resize(&mut self, rows: usize, cols: usize) -> (usize, usize) {
+        self.rows = rows.max(1);
+        self.cols = cols.max(1);
+        self.row = self.row.min(self.rows - 1);
+        self.col = self.col.min(self.cols - 1);
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.wrap = false;
+        self.pending_utf8.clear();
+        (self.row, self.col)
+    }
+
+    fn cursor(&self) -> (usize, usize) {
+        (self.row.min(self.rows - 1), self.col.min(self.cols - 1))
+    }
+
+    fn set_region(&mut self, top: usize, bottom: usize) {
+        self.scroll_top = top.min(self.rows - 1);
+        self.scroll_bottom = bottom.clamp(self.scroll_top, self.rows - 1);
+        self.wrap = false;
+        self.row = if self.origin { self.scroll_top } else { 0 };
+        self.col = 0;
+    }
+
+    fn linefeed(&mut self) {
+        if self.row != self.scroll_bottom && self.row + 1 < self.rows {
+            self.row += 1;
         }
-        let mut out = Vec::new();
-        for part in raw.split(';') {
-            if part.contains(':') {
-                let sub: Vec<&str> = part.split(':').collect();
-                let head: i32 = if sub[0].is_empty() { 0 } else { sub[0].parse().ok()? };
-                if (head == 38 || head == 48) && sub.len() >= 3 {
-                    if sub[1] == "5" {
-                        let idx: i32 = if sub[2].is_empty() { 0 } else { sub[2].parse().ok()? };
-                        out.extend_from_slice(&[head, 5, idx]);
-                        continue;
-                    }
-                    let mut vals: Vec<i32> = Vec::new();
-                    for x in &sub[2..] {
-                        vals.push(if x.is_empty() { 0 } else { x.parse().ok()? });
-                    }
-                    while vals.len() > 3 {
-                        vals.remove(0);
-                    }
-                    while vals.len() < 3 {
-                        vals.push(0);
-                    }
-                    out.push(head);
-                    out.push(2);
-                    out.extend_from_slice(&vals);
+        self.wrap = false;
+    }
+
+    fn reverse_index(&mut self) {
+        if self.row != self.scroll_top && self.row > 0 {
+            self.row -= 1;
+        }
+        self.wrap = false;
+    }
+
+    fn put_char(&mut self, width: usize) {
+        if width == 0 || width > self.cols {
+            return;
+        }
+        if self.wrap {
+            if self.autowrap {
+                self.col = 0;
+                self.linefeed();
+            } else {
+                self.wrap = false;
+                self.col = self.cols - 1;
+            }
+        }
+        if self.col + width > self.cols {
+            if self.autowrap {
+                self.col = 0;
+                self.linefeed();
+            } else {
+                self.col = self.cols - width;
+            }
+        }
+        if self.col + width >= self.cols {
+            self.col = self.cols - 1;
+            self.wrap = self.autowrap;
+        } else {
+            self.col += width;
+        }
+    }
+
+    fn put_ascii_run(&mut self, mut n: usize) {
+        while n > 0 {
+            if self.wrap {
+                if self.autowrap {
+                    self.col = 0;
+                    self.linefeed();
+                } else {
+                    self.wrap = false;
+                    self.col = self.cols - 1;
+                }
+            }
+            let space = self.cols - self.col;
+            if n < space {
+                self.col += n;
+                return;
+            }
+            n -= space;
+            if !self.autowrap {
+                self.col = self.cols - 1;
+                self.wrap = false;
+                return;
+            }
+            self.col = self.cols - 1;
+            self.wrap = true;
+            if n == 0 {
+                return;
+            }
+        }
+    }
+
+    fn text(&mut self, data: &[u8]) {
+        let mut i = 0usize;
+
+        if !self.pending_utf8.is_empty() {
+            let mut pending = std::mem::take(&mut self.pending_utf8);
+            while !pending.is_empty() && i < data.len() {
+                pending.push(data[i]);
+                i += 1;
+                match std::str::from_utf8(&pending) {
+                    Ok(s) => {
+                        for ch in s.chars() {
+                            self.put_char(char_width(ch));
+                        }
+                        pending.clear();
+                    },
+                    Err(e) => {
+                        let valid = e.valid_up_to();
+                        if valid > 0 {
+                            let s = unsafe { std::str::from_utf8_unchecked(&pending[..valid]) };
+                            for ch in s.chars() {
+                                self.put_char(char_width(ch));
+                            }
+                            pending.drain(..valid);
+                        }
+                        if e.error_len().is_some() {
+                            pending.clear();
+                        }
+                    },
+                }
+            }
+            self.pending_utf8 = pending;
+        }
+
+        let n = data.len();
+        while i < n {
+            let b = data[i];
+            if b < 0x20 {
+                i += 1;
+                match b {
+                    0x08 => {
+                        self.wrap = false;
+                        if self.col > 0 {
+                            self.col -= 1;
+                        }
+                    },
+                    0x09 => {
+                        self.wrap = false;
+                        let next = (self.col / 8 + 1) * 8;
+                        self.col = next.min(self.cols - 1);
+                    },
+                    0x0a..=0x0c => self.linefeed(),
+                    0x0d => {
+                        self.col = 0;
+                        self.wrap = false;
+                    },
+                    _ => {},
+                }
+            } else if b < 0x7f {
+                let start = i;
+                while i < n && (0x20..0x7f).contains(&data[i]) {
+                    i += 1;
+                }
+                self.put_ascii_run(i - start);
+            } else if b == 0x7f {
+                i += 1;
+            } else {
+                let start = i;
+                let needed = if b & 0xE0 == 0xC0 {
+                    2
+                } else if b & 0xF0 == 0xE0 {
+                    3
+                } else if b & 0xF8 == 0xF0 {
+                    4
+                } else {
+                    1
+                };
+                if needed == 1 {
+                    i += 1;
                     continue;
                 }
-                out.push(head);
-                continue;
-            }
-            if part.is_empty() {
-                out.push(0);
-            } else {
-                out.push(part.parse().ok()?);
-            }
-        }
-        Some(out)
-    }
-
-    pub fn apply(&mut self, raw: &str) {
-        let Some(params) = Self::parse_params(raw) else { return };
-        let mut i = 0usize;
-        while i < params.len() {
-            let p = params[i];
-            match p {
-                0 => self.reset(),
-                1 => self.bold = true,
-                2 => self.dim = true,
-                3 => self.italic = true,
-                4 => self.underline = true,
-                5 => self.blink = true,
-                7 => self.reverse = true,
-                8 => self.conceal = true,
-                9 => self.strike = true,
-                22 => {
-                    self.bold = false;
-                    self.dim = false;
-                },
-                23 => self.italic = false,
-                24 => self.underline = false,
-                25 => self.blink = false,
-                27 => self.reverse = false,
-                28 => self.conceal = false,
-                29 => self.strike = false,
-                30..=37 => self.fg = Some(Color::Idx((p - 30) as u8)),
-                38 => {
-                    if i + 2 < params.len() && params[i + 1] == 5 {
-                        self.fg = Some(Color::Idx((params[i + 2] & 0xFF) as u8));
-                        i += 2;
-                    } else if i + 4 < params.len() && params[i + 1] == 2 {
-                        self.fg = Some(Color::Rgb(
-                            (params[i + 2] & 0xFF) as u8,
-                            (params[i + 3] & 0xFF) as u8,
-                            (params[i + 4] & 0xFF) as u8,
-                        ));
-                        i += 4;
-                    }
-                },
-                39 => self.fg = None,
-                40..=47 => self.bg = Some(Color::Idx((p - 40) as u8)),
-                48 => {
-                    if i + 2 < params.len() && params[i + 1] == 5 {
-                        self.bg = Some(Color::Idx((params[i + 2] & 0xFF) as u8));
-                        i += 2;
-                    } else if i + 4 < params.len() && params[i + 1] == 2 {
-                        self.bg = Some(Color::Rgb(
-                            (params[i + 2] & 0xFF) as u8,
-                            (params[i + 3] & 0xFF) as u8,
-                            (params[i + 4] & 0xFF) as u8,
-                        ));
-                        i += 4;
-                    }
-                },
-                49 => self.bg = None,
-                90..=97 => self.fg = Some(Color::Idx((p - 90 + 8) as u8)),
-                100..=107 => self.bg = Some(Color::Idx((p - 100 + 8) as u8)),
-                _ => {},
-            }
-            i += 1;
-        }
-    }
-
-    fn color_sgr(color: &Option<Color>, fg: bool) -> String {
-        match color {
-            None => {
-                if fg {
-                    "39".to_owned()
-                } else {
-                    "49".to_owned()
+                if start + needed > n {
+                    self.pending_utf8.extend_from_slice(&data[start..]);
+                    break;
                 }
-            },
-            Some(Color::Idx(n)) => {
-                format!("{};5;{}", if fg { "38" } else { "48" }, n)
-            },
-            Some(Color::Rgb(r, g, b)) => {
-                format!("{};2;{};{};{}", if fg { "38" } else { "48" }, r, g, b)
-            },
+                match std::str::from_utf8(&data[start..start + needed]) {
+                    Ok(s) => {
+                        for ch in s.chars() {
+                            self.put_char(char_width(ch));
+                        }
+                        i = start + needed;
+                    },
+                    Err(_) => {
+                        i += 1;
+                    },
+                }
+            }
         }
     }
 
-    pub fn restore(&self) -> Vec<u8> {
-        let mut parts = vec!["0".to_owned()];
-        if self.bold {
-            parts.push("1".to_owned());
+    fn esc(&mut self, c: u8) {
+        match c {
+            b'7' => self.saved = self.snapshot(),
+            b'8' => {
+                let s = self.saved;
+                self.restore(s);
+            },
+            b'D' => self.linefeed(),
+            b'E' => {
+                self.col = 0;
+                self.linefeed();
+            },
+            b'M' => self.reverse_index(),
+            _ => {},
         }
-        if self.dim {
-            parts.push("2".to_owned());
-        }
-        if self.italic {
-            parts.push("3".to_owned());
-        }
-        if self.underline {
-            parts.push("4".to_owned());
-        }
-        if self.blink {
-            parts.push("5".to_owned());
-        }
-        if self.reverse {
-            parts.push("7".to_owned());
-        }
-        if self.conceal {
-            parts.push("8".to_owned());
-        }
-        if self.strike {
-            parts.push("9".to_owned());
-        }
-        parts.push(Self::color_sgr(&self.fg, true));
-        parts.push(Self::color_sgr(&self.bg, false));
-        format!("\x1b[{}m", parts.join(";")).into_bytes()
     }
+
+    fn csi(&mut self, body: &[u8], fin: char) {
+        if body.first() == Some(&b'?') {
+            if matches!(fin, 'h' | 'l') {
+                if has_param(body, 6) {
+                    self.origin = fin == 'h';
+                }
+                if has_param(body, 7) {
+                    self.autowrap = fin == 'h';
+                }
+                if has_param(body, 1049) || has_param(body, 1047) || has_param(body, 47) {
+                    if fin == 'h' {
+                        if !self.alt {
+                            self.alt_saved = self.snapshot();
+                            self.alt = true;
+                        }
+                    } else if self.alt {
+                        self.alt = false;
+                        let s = self.alt_saved;
+                        self.restore(s);
+                    }
+                }
+            }
+            return;
+        }
+        if body.first().is_some_and(|b| matches!(b, b'>' | b'<' | b'=' | b'!')) {
+            return;
+        }
+        let rows = self.rows;
+        let cols = self.cols;
+        match fin {
+            'A' => {
+                let n = param(body, 0, 1).max(1);
+                let min_row = if self.row >= self.scroll_top { self.scroll_top } else { 0 };
+                self.row = self.row.saturating_sub(n).max(min_row);
+                self.wrap = false;
+            },
+            'B' => {
+                let n = param(body, 0, 1).max(1);
+                let max_row =
+                    if self.row <= self.scroll_bottom { self.scroll_bottom } else { rows - 1 };
+                self.row = (self.row + n).min(max_row);
+                self.wrap = false;
+            },
+            'C' => {
+                let n = param(body, 0, 1).max(1);
+                self.col = (self.col + n).min(cols - 1);
+                self.wrap = false;
+            },
+            'D' => {
+                let n = param(body, 0, 1).max(1);
+                self.col = self.col.saturating_sub(n);
+                self.wrap = false;
+            },
+            'E' => {
+                let n = param(body, 0, 1).max(1);
+                let max_row =
+                    if self.row <= self.scroll_bottom { self.scroll_bottom } else { rows - 1 };
+                self.row = (self.row + n).min(max_row);
+                self.col = 0;
+                self.wrap = false;
+            },
+            'F' => {
+                let n = param(body, 0, 1).max(1);
+                let min_row = if self.row >= self.scroll_top { self.scroll_top } else { 0 };
+                self.row = self.row.saturating_sub(n).max(min_row);
+                self.col = 0;
+                self.wrap = false;
+            },
+            'G' | '`' => {
+                let n = param(body, 0, 1).max(1);
+                self.col = (n - 1).min(cols - 1);
+                self.wrap = false;
+            },
+            'H' | 'f' => {
+                let r = param(body, 0, 1).max(1) - 1;
+                let c = param(body, 1, 1).max(1) - 1;
+                self.row = if self.origin {
+                    (self.scroll_top + r).min(self.scroll_bottom)
+                } else {
+                    r.min(rows - 1)
+                };
+                self.col = c.min(cols - 1);
+                self.wrap = false;
+            },
+            'd' => {
+                let r = param(body, 0, 1).max(1) - 1;
+                self.row = if self.origin {
+                    (self.scroll_top + r).min(self.scroll_bottom)
+                } else {
+                    r.min(rows - 1)
+                };
+                self.wrap = false;
+            },
+            'a' => {
+                let n = param(body, 0, 1).max(1);
+                self.col = (self.col + n).min(cols - 1);
+                self.wrap = false;
+            },
+            'e' => {
+                let n = param(body, 0, 1).max(1);
+                self.row = (self.row + n).min(rows - 1);
+                self.wrap = false;
+            },
+            's' if body.is_empty() => {
+                self.saved = self.snapshot();
+            },
+            'u' if body.is_empty() => {
+                let s = self.saved;
+                self.restore(s);
+            },
+            _ => {},
+        }
+    }
+}
+
+fn param(body: &[u8], idx: usize, default: usize) -> usize {
+    let mut n = 0usize;
+    let mut cur = 0usize;
+    let mut seen = false;
+    for &b in body {
+        if b == b';' {
+            if n == idx {
+                return if seen { cur } else { default };
+            }
+            n += 1;
+            cur = 0;
+            seen = false;
+        } else if b.is_ascii_digit() {
+            cur = cur.saturating_mul(10).saturating_add((b - b'0') as usize);
+            seen = true;
+        }
+    }
+    if n == idx && seen {
+        cur
+    } else {
+        default
+    }
+}
+
+fn has_param(body: &[u8], val: usize) -> bool {
+    let mut cur = 0usize;
+    let mut seen = false;
+    for &b in body {
+        if b == b';' {
+            if seen && cur == val {
+                return true;
+            }
+            cur = 0;
+            seen = false;
+        } else if b.is_ascii_digit() {
+            cur = cur.saturating_mul(10).saturating_add((b - b'0') as usize);
+            seen = true;
+        }
+    }
+    seen && cur == val
+}
+
+fn push_usize(out: &mut Vec<u8>, mut v: usize) {
+    if v == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut idx = tmp.len();
+    while v > 0 {
+        idx -= 1;
+        tmp[idx] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.extend_from_slice(&tmp[idx..]);
 }
 
 pub struct OutputParser {
     pub pending: Vec<u8>,
     pub alt_screen: bool,
-}
-
-impl Default for OutputParser {
-    fn default() -> Self {
-        Self::new()
-    }
+    cursor: CursorTracker,
 }
 
 impl OutputParser {
-    pub fn new() -> Self {
-        Self { pending: Vec::new(), alt_screen: false }
+    pub fn new(rows: usize, cols: usize) -> Self {
+        Self { pending: Vec::new(), alt_screen: false, cursor: CursorTracker::new(rows, cols) }
     }
 
     pub fn flush_pending(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.pending)
+    }
+
+    pub fn cursor(&self) -> (usize, usize) {
+        self.cursor.cursor()
+    }
+
+    pub fn resize(&mut self, rows: usize, cols: usize) -> (usize, usize) {
+        self.cursor.resize(rows, cols)
     }
 
     fn osc_query(payload: &[u8]) -> bool {
@@ -290,76 +554,60 @@ impl OutputParser {
         out
     }
 
-    fn csi(
-        &mut self,
-        seq: &[u8],
-        body: &[u8],
-        fin: char,
-        replay: bool,
-        rows: usize,
-        sgr: &mut SGRState,
-    ) -> Option<Vec<u8>> {
-        let raw: String = body.iter().map(|&b| b as char).collect();
-        if matches!(fin, 'h' | 'l') && raw.starts_with('?') {
-            if raw[1..].split(';').any(|p| matches!(p, "1049" | "1047" | "47")) {
-                self.alt_screen = fin == 'h';
-            }
+    fn csi_seq(&mut self, seq: &[u8], body: &[u8], fin: char, replay: bool, out: &mut Vec<u8>) {
+        if matches!(fin, 'h' | 'l')
+            && body.starts_with(b"?")
+            && (has_param(body, 1049) || has_param(body, 1047) || has_param(body, 47))
+        {
+            self.alt_screen = fin == 'h';
         }
-        if fin == 'm' && !raw.chars().any(|ch| "?><=!".contains(ch)) {
-            sgr.apply(&raw);
-            return Some(seq.to_vec());
-        }
-        if fin == 'r' && !raw.chars().any(|ch| "?><=!$".contains(ch)) {
-            let parts: Vec<&str> = raw.split(';').collect();
-            let top: i32 = parts.first().and_then(|p| if p.is_empty() { Some(0) } else { p.parse().ok() }).unwrap_or(0);
-            let bottom: i32 = parts
-                .get(1)
-                .and_then(|p| if p.is_empty() { Some(0) } else { p.parse().ok() })
-                .unwrap_or(0);
-            let mut top = if top <= 0 { 1 } else { top };
-            let mut bottom = if bottom <= 0 || bottom > rows as i32 { rows as i32 } else { bottom };
-            if top < 1 {
-                top = 1;
-            }
-            if bottom > rows as i32 {
-                bottom = rows as i32;
-            }
+        if fin == 'r' && !body.iter().any(|&b| matches!(b, b'?' | b'>' | b'<' | b'=' | b'!' | b'$'))
+        {
+            let rows = self.cursor.rows as i32;
+            let top = param(body, 0, 0) as i32;
+            let bottom = param(body, 1, 0) as i32;
+            let top = if top <= 0 { 1 } else { top.min(rows) };
+            let bottom = if bottom <= 0 || bottom > rows { rows } else { bottom };
             if top >= bottom {
-                return Some(Vec::new());
+                return;
             }
-            return Some(format!("\x1b[{top};{bottom}r").into_bytes());
+            out.extend_from_slice(b"\x1b[");
+            push_usize(out, top as usize);
+            out.push(b';');
+            push_usize(out, bottom as usize);
+            out.push(b'r');
+            self.cursor.set_region(top as usize - 1, bottom as usize - 1);
+            return;
         }
         if replay {
             if matches!(fin, 'n' | 'c' | 't' | 'u' | 'x') {
-                return Some(Vec::new());
+                return;
             }
-            if fin == 'p' && raw.contains('$') {
-                return Some(Vec::new());
+            if fin == 'p' && body.contains(&b'$') {
+                return;
             }
         }
-        Some(seq.to_vec())
+        out.extend_from_slice(seq);
+        self.cursor.csi(body, fin);
     }
 
-    pub fn feed(&mut self, data: &[u8], replay: bool, rows: usize, sgr: &mut SGRState) -> Vec<u8> {
-        if data.is_empty() && self.pending.is_empty() {
-            return Vec::new();
-        }
-        let mut buf = std::mem::take(&mut self.pending);
-        buf.extend_from_slice(data);
-        let mut out = Vec::with_capacity(buf.len());
+    fn scan(&mut self, buf: &[u8], replay: bool, out: &mut Vec<u8>) {
         let n = buf.len();
         let mut i = 0usize;
-
         while i < n {
             let j = match buf[i..].iter().position(|&b| b == 0x1b) {
                 Some(off) => i + off,
                 None => {
-                    out.extend_from_slice(&buf[i..]);
+                    let span = &buf[i..];
+                    out.extend_from_slice(span);
+                    self.cursor.text(span);
                     break;
                 },
             };
             if j > i {
-                out.extend_from_slice(&buf[i..j]);
+                let span = &buf[i..j];
+                out.extend_from_slice(span);
+                self.cursor.text(span);
             }
             i = j;
             if i + 1 >= n {
@@ -381,12 +629,9 @@ impl OutputParser {
                         self.pending = buf[i..].to_vec();
                         break;
                     }
-                    let seq = &buf[i..=k];
                     let body = &buf[i + 2..k];
                     let fin = buf[k] as char;
-                    if let Some(processed) = self.csi(seq, body, fin, replay, rows, sgr) {
-                        out.extend_from_slice(&processed);
-                    }
+                    self.csi_seq(&buf[i..=k], body, fin, replay, out);
                     i = k + 1;
                 },
                 0x5d => {
@@ -418,7 +663,10 @@ impl OutputParser {
                 },
                 0x50 | 0x5f | 0x5e | 0x58 => {
                     let start = i + 2;
-                    let st = buf[start..].windows(2).position(|w| w == b"\x1b\\").map(|o| start + o);
+                    let st = buf[start..]
+                        .windows(2)
+                        .position(|w| w == b"\x1b\\")
+                        .map(|o| start + o);
                     let Some(st) = st else {
                         if n - i > 4 * 1024 * 1024 {
                             out.extend_from_slice(&buf[i..]);
@@ -431,9 +679,9 @@ impl OutputParser {
                     let payload = &buf[start..st];
                     let mut keep = true;
                     if replay {
-                        if c == 0x50 && Self::dcs_query(payload) {
-                            keep = false;
-                        } else if c == 0x5f && Self::apc_query(payload) {
+                        if (c == 0x50 && Self::dcs_query(payload))
+                            || (c == 0x5f && Self::apc_query(payload))
+                        {
                             keep = false;
                         } else if c == 0x5f && payload.starts_with(b"G") {
                             out.extend_from_slice(&Self::quiet_kitty(payload));
@@ -456,9 +704,11 @@ impl OutputParser {
                 },
                 0x63 => {
                     self.alt_screen = false;
-                    sgr.reset();
+                    self.cursor.reset(self.cursor.rows);
                     out.extend_from_slice(&buf[i..i + 2]);
-                    out.extend_from_slice(format!("\x1b[1;{}r", rows.max(1)).as_bytes());
+                    out.extend_from_slice(b"\x1b[1;");
+                    push_usize(out, self.cursor.rows);
+                    out.push(b'r');
                     i += 2;
                 },
                 0x5a => {
@@ -477,11 +727,31 @@ impl OutputParser {
                 },
                 _ => {
                     out.extend_from_slice(&buf[i..i + 2]);
+                    self.cursor.esc(c);
                     i += 2;
                 },
             }
         }
-        out
+    }
+
+    pub fn feed<'a>(&mut self, data: &'a [u8], replay: bool) -> Cow<'a, [u8]> {
+        if data.is_empty() && self.pending.is_empty() {
+            return Cow::Borrowed(data);
+        }
+        if self.pending.is_empty() {
+            if !data.contains(&0x1b) {
+                self.cursor.text(data);
+                return Cow::Borrowed(data);
+            }
+            let mut out = Vec::with_capacity(data.len());
+            self.scan(data, replay, &mut out);
+            return Cow::Owned(out);
+        }
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.extend_from_slice(data);
+        let mut out = Vec::with_capacity(buf.len());
+        self.scan(&buf, replay, &mut out);
+        Cow::Owned(out)
     }
 }
 
@@ -534,121 +804,4 @@ pub fn fit_suffix(s: &str, width: usize) -> String {
     }
     chars.reverse();
     chars.into_iter().collect()
-}
-
-#[derive(Debug, Clone)]
-pub struct InputMode {
-    pub chars: String,
-    pub original: String,
-    pub pending_utf8: Vec<u8>,
-}
-
-pub struct BarRenderer;
-
-impl BarRenderer {
-    const BAR_BG: &'static [u8] = b"\x1b[48;2;46;52;64m";
-    const ACTIVE: &'static [u8] = b"\x1b[1;38;2;46;52;64;48;2;136;192;208m";
-    const INACTIVE: &'static [u8] = b"\x1b[22;38;2;129;161;193;48;2;46;52;64m";
-    const PROMPT: &'static [u8] = b"\x1b[1;38;2;216;222;233;48;2;46;52;64m";
-
-    pub fn render(
-        rows: usize,
-        cols: usize,
-        sessions: &[SessionInfo],
-        active_id: Option<u32>,
-        input_mode: Option<&InputMode>,
-        cursor: (usize, usize),
-        sgr: &SGRState,
-    ) -> Vec<u8> {
-        let (mut cur_r, mut cur_c) = cursor;
-        cur_r = cur_r.min(rows.saturating_sub(2));
-        cur_c = cur_c.min(cols.saturating_sub(1));
-
-        let mut out = Vec::new();
-        out.extend_from_slice(b"\x1b[0m\x1b[49m");
-        out.extend_from_slice(format!("\x1b[{rows};1H").as_bytes());
-        out.extend_from_slice(Self::BAR_BG);
-
-        if let Some(mode) = input_mode {
-            let prefix = format!(" 重命名 {}: ", mode.original);
-            let text = format!("{prefix}{}", mode.chars);
-            let visible = fit_suffix(&text, cols.saturating_sub(1).max(1));
-            out.extend_from_slice(Self::PROMPT);
-            out.extend_from_slice(visible.as_bytes());
-            out.extend_from_slice(b"\x1b[7m \x1b[27m");
-            out.extend_from_slice(Self::BAR_BG);
-            out.extend_from_slice(b"\x1b[K");
-        } else {
-            if !sessions.is_empty() {
-                let mut items: Vec<(String, bool, usize)> = sessions
-                    .iter()
-                    .map(|s| {
-                        let text = format!(" {} ", s.name);
-                        let w = str_width(&text);
-                        (text, Some(s.id) == active_id, w)
-                    })
-                    .collect();
-                let mut active_idx = 0usize;
-                for (idx, s) in sessions.iter().enumerate() {
-                    if Some(s.id) == active_id {
-                        active_idx = idx;
-                        break;
-                    }
-                }
-                let total: usize = items.iter().map(|i| i.2).sum();
-                let (lo, hi) = if total <= cols {
-                    (0usize, items.len())
-                } else {
-                    let mut lo = active_idx;
-                    let mut hi = active_idx + 1;
-                    if items[active_idx].2 > cols {
-                        let avail = cols.saturating_sub(2).max(1);
-                        let name = truncate_to_width(&sessions[active_idx].name, avail);
-                        let text = format!(" {name} ");
-                        let w = cols.min(str_width(&text));
-                        items[active_idx] = (text, true, w);
-                    }
-                    let mut used = items[active_idx].2;
-                    let mut left: isize = active_idx as isize - 1;
-                    let mut right = active_idx + 1;
-                    loop {
-                        let mut progressed = false;
-                        if left >= 0 {
-                            let l = left as usize;
-                            if used + items[l].2 <= cols {
-                                used += items[l].2;
-                                lo = l;
-                                left -= 1;
-                                progressed = true;
-                            }
-                        }
-                        if right < items.len() && used + items[right].2 <= cols {
-                            used += items[right].2;
-                            hi = right + 1;
-                            right += 1;
-                            progressed = true;
-                        }
-                        if !progressed {
-                            break;
-                        }
-                    }
-                    (lo, hi)
-                };
-                for (text, is_active, _) in &items[lo..hi] {
-                    out.extend_from_slice(if *is_active {
-                        Self::ACTIVE
-                    } else {
-                        Self::INACTIVE
-                    });
-                    out.extend_from_slice(text.as_bytes());
-                }
-            }
-            out.extend_from_slice(Self::BAR_BG);
-            out.extend_from_slice(b"\x1b[K");
-        }
-
-        out.extend_from_slice(&sgr.restore());
-        out.extend_from_slice(format!("\x1b[{};{}H", cur_r + 1, cur_c + 1).as_bytes());
-        out
-    }
 }

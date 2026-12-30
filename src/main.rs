@@ -1,7 +1,6 @@
 mod client;
 mod daemon;
 mod term;
-mod vterm;
 
 use std::collections::HashMap;
 use std::env;
@@ -40,26 +39,23 @@ pub const S_PROCESS: u32 = 106;
 
 pub const HELP: &str = "用法: tm [命令]
 
-  tm              打开极简终端会话管理器（默认纯净模式）
-  tm new          新建并进入一个新会话（默认纯净模式）
-  tm --bar        打开并显示底边栏
-  tm --pure       以纯净模式打开（隐藏底边栏）
+  tm              打开极简终端会话管理器
+  tm new          新建并进入一个新会话
   tm ls           列出会话
   tm kill <名称>  删除会话
   tm --help       显示帮助
 
 快捷键（延续 Zellij / zj）：
   Ctrl+T 后：
-    n 新建会话    x 关闭会话    r 重命名会话
+    n 新建会话    x 关闭会话    r 重命名当前会话
     h/Left/Up/k 上一个会话    l/Right/Down/j 下一个会话
-    1-9 切换会话    z 切换纯净模式（隐藏底边栏）
-    Esc 退出前缀
+    1-9 切换会话    Esc 退出前缀
 
   Ctrl+O：弹出会话列表
     ↑/↓/k/j 选择    Enter 切换    Esc 取消
-    d 分离（会话保持后台运行）    r 重命名当前会话
+    d 分离（会话保持后台运行）    r 重命名选中的会话
 
-底边栏只占用一行，不接管鼠标；普通按键、Alt 语音输入、
+终端内容占满整个窗口；不接管鼠标，普通按键、Alt 语音输入、
 Alacritty 原生搜索和 Kitty 图片协议均保持透传。
 ";
 
@@ -490,7 +486,7 @@ pub fn cli_kill(name: &str) -> i32 {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let code = if args.len() <= 1 {
-        client::run_client(true, false)
+        client::run_client(false)
     } else {
         match args[1].as_str() {
             "--daemon" => daemon::run_daemon(),
@@ -500,13 +496,7 @@ fn main() {
             },
             "ls" => cli_list(),
             "kill" => cli_kill(args[2..].join(" ").trim()),
-            "--pure" | "--clean" => client::run_client(true, false),
-            "--bar" | "--normal" => client::run_client(false, false),
-            "new" | "--new" => {
-                let pure = !args[2..].iter().any(|a| a == "--bar" || a == "--normal");
-                client::run_client(pure, true)
-            },
-            "attach" | "a" => client::run_client(true, false),
+            "new" => client::run_client(true),
             other => {
                 eprintln!("未知命令: {other}\n");
                 eprint!("{HELP}");

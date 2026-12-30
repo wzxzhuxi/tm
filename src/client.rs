@@ -9,8 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::term::{str_width, truncate_to_width, BarRenderer, InputMode, OutputParser, SGRState};
-use crate::vterm::VTerm;
+use crate::term::{fit_suffix, str_width, truncate_to_width, OutputParser};
 use crate::*;
 
 static SIGNAL_WINCH: AtomicBool = AtomicBool::new(false);
@@ -35,6 +34,19 @@ struct PopupState {
     selected: usize,
     scroll: usize,
     used_alt: bool,
+    editing: Option<InputMode>,
+}
+
+#[derive(Debug, Clone)]
+struct InputMode {
+    chars: String,
+    original: String,
+    pending_utf8: Vec<u8>,
+}
+
+struct ReplayState {
+    data: Vec<u8>,
+    offset: usize,
 }
 
 fn is_ctrl_t_token(tok: &[u8]) -> bool {
@@ -141,19 +153,15 @@ pub struct Client {
     sessions: Vec<SessionInfo>,
     active_id: Option<u32>,
     parser: OutputParser,
-    sgr: SGRState,
-    vterm: VTerm,
     sock_buf: Vec<u8>,
     inbuf: Vec<u8>,
-    input_mode: Option<InputMode>,
     tm_mode: TmMode,
-    pure_mode: bool,
     popup: Option<PopupState>,
     popup_resized: bool,
     skip_history_once: bool,
     exit_on_signal: bool,
     running: bool,
-    replaying: bool,
+    replay: Option<ReplayState>,
     cleaned: bool,
     initialized: bool,
     orig_termios: Option<libc::termios>,
@@ -163,29 +171,24 @@ pub struct Client {
 }
 
 impl Client {
-    fn new(sock: UnixStream, pure_mode: bool) -> Self {
+    fn new(sock: UnixStream) -> Self {
         let (rows, cols) = get_term_size();
-        let content_rows = if pure_mode { rows.max(1) } else { rows.saturating_sub(1).max(1) };
         Self {
             sock,
             rows,
             cols,
             sessions: Vec::new(),
             active_id: None,
-            parser: OutputParser::new(),
-            sgr: SGRState::new(),
-            vterm: VTerm::new(content_rows, cols),
+            parser: OutputParser::new(rows.max(1), cols),
             sock_buf: Vec::new(),
             inbuf: Vec::new(),
-            input_mode: None,
             tm_mode: TmMode::Normal,
-            pure_mode,
             popup: None,
             popup_resized: false,
             skip_history_once: false,
             exit_on_signal: false,
             running: true,
-            replaying: false,
+            replay: None,
             cleaned: false,
             initialized: false,
             orig_termios: None,
@@ -195,46 +198,11 @@ impl Client {
         }
     }
 
-    fn term_rows(&self) -> usize {
-        if self.pure_mode {
-            self.rows.max(1)
-        } else {
-            self.rows.saturating_sub(1).max(1)
-        }
-    }
-
     fn send_resize(&mut self) {
-        let mut payload = Vec::with_capacity(9);
+        let mut payload = Vec::with_capacity(8);
         payload.extend_from_slice(&(self.rows as u32).to_be_bytes());
         payload.extend_from_slice(&(self.cols as u32).to_be_bytes());
-        payload.push(u8::from(self.pure_mode));
         self.send_msg(C_RESIZE, &payload);
-    }
-
-    fn set_pure_mode(&mut self, pure: bool) {
-        if self.pure_mode == pure {
-            return;
-        }
-        self.pure_mode = pure;
-        let (mut cur_r, mut cur_c) = self.vterm.cursor();
-        self.vterm.resize(self.term_rows(), self.cols);
-        cur_r = cur_r.min(self.term_rows().saturating_sub(1));
-        cur_c = cur_c.min(self.cols.saturating_sub(1));
-        let region = format!("\x1b[1;{}r", self.term_rows()).into_bytes();
-        let cup = format!("\x1b[{};{}H", cur_r + 1, cur_c + 1).into_bytes();
-        self.vterm.feed(&region);
-        self.vterm.feed(&cup);
-        let mut out = Vec::new();
-        out.extend_from_slice(&region);
-        if pure {
-            out.extend_from_slice(format!("\x1b[{};1H\x1b[2K", self.rows).as_bytes());
-        }
-        out.extend_from_slice(&cup);
-        if !pure {
-            out.extend_from_slice(&self.draw_bar_bytes());
-        }
-        self.write_out(&out);
-        self.send_resize();
     }
 
     fn write_out(&mut self, data: &[u8]) {
@@ -276,34 +244,6 @@ impl Client {
         }
     }
 
-    fn active_name(&self) -> String {
-        self.sessions
-            .iter()
-            .find(|s| Some(s.id) == self.active_id)
-            .map(|s| s.name.clone())
-            .unwrap_or_default()
-    }
-
-    fn draw_bar_bytes(&self) -> Vec<u8> {
-        if self.pure_mode {
-            return Vec::new();
-        }
-        BarRenderer::render(
-            self.rows,
-            self.cols,
-            &self.sessions,
-            self.active_id,
-            self.input_mode.as_ref(),
-            self.vterm.cursor(),
-            &self.sgr,
-        )
-    }
-
-    fn draw_bar(&mut self) {
-        let bar = self.draw_bar_bytes();
-        self.write_out(&bar);
-    }
-
     fn update_shell_state_link(&mut self, sid: u32) {
         let Some(window_id) = env::var_os("ALACRITTY_WINDOW_ID") else { return };
         let runtime = state_dir();
@@ -334,54 +274,65 @@ impl Client {
         }
     }
 
-    fn start_replay(&mut self, sid: u32, data: &[u8]) {
-        self.replaying = true;
+    fn begin_replay(&mut self, sid: u32, data: Vec<u8>) {
         self.write_out(b"\x1bc");
-        self.vterm = VTerm::new(self.term_rows(), self.cols);
-        self.parser = OutputParser::new();
-        self.sgr.reset();
-        self.input_mode = None;
+        let rows = self.rows.max(1);
+        self.parser = OutputParser::new(rows, self.cols);
         self.inbuf.clear();
         self.esc_deadline = None;
-        let region = format!("\x1b[1;{}r", self.term_rows()).into_bytes();
-        self.vterm.feed(&region);
-        self.write_out(&region);
-
-        for piece in data.chunks(65536) {
-            let filtered = self.parser.feed(piece, true, self.term_rows(), &mut self.sgr);
-            if !filtered.is_empty() {
-                self.vterm.feed(&filtered);
-                self.write_out(&filtered);
-            }
-        }
-        let leftover = self.parser.flush_pending();
-        if !leftover.is_empty() {
-            self.vterm.feed(&leftover);
-            self.write_out(&leftover);
-        }
-
         self.active_id = Some(sid);
         self.update_shell_state_link(sid);
-        self.initialized = true;
-        self.drop_responses_until = Instant::now() + Duration::from_millis(500);
-        self.replaying = false;
-        self.draw_bar();
+        let region = format!("\x1b[1;{rows}r").into_bytes();
+        self.write_out(&region);
+        self.replay = Some(ReplayState { data, offset: 0 });
+    }
+
+    fn process_replay(&mut self) {
+        let Some(mut state) = self.replay.take() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_millis(4);
+        let mut finished = false;
+        loop {
+            if state.offset >= state.data.len() {
+                finished = true;
+                break;
+            }
+            let end = (state.offset + 65536).min(state.data.len());
+            let filtered = self.parser.feed(&state.data[state.offset..end], true);
+            if !filtered.is_empty() {
+                let bytes: &[u8] = &filtered;
+                self.write_out(bytes);
+            }
+            state.offset = end;
+            if !self.running {
+                finished = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        if finished {
+            if self.running {
+                let leftover = self.parser.flush_pending();
+                if !leftover.is_empty() {
+                    self.write_out(&leftover);
+                }
+                self.initialized = true;
+                self.drop_responses_until = Instant::now() + Duration::from_millis(500);
+            }
+        } else {
+            self.replay = Some(state);
+        }
     }
 
     fn process_output(&mut self, data: &[u8]) {
-        if self.replaying {
-            return;
-        }
-        let filtered = self.parser.feed(data, false, self.term_rows(), &mut self.sgr);
-        let mut out = Vec::new();
+        let filtered = self.parser.feed(data, false);
         if !filtered.is_empty() {
-            self.vterm.feed(&filtered);
-            out.extend_from_slice(&filtered);
+            let bytes: &[u8] = &filtered;
+            self.write_out(bytes);
         }
-        if self.parser.pending.is_empty() {
-            out.extend_from_slice(&self.draw_bar_bytes());
-        }
-        self.write_out(&out);
     }
 
     fn handle_resize(&mut self) {
@@ -392,34 +343,22 @@ impl Client {
         if self.popup.is_some() {
             self.rows = new_rows;
             self.cols = new_cols;
-            self.vterm.resize(self.term_rows(), self.cols);
+            self.parser.resize(self.rows.max(1), self.cols);
             self.send_resize();
             self.popup_resized = true;
             self.adjust_popup_scroll();
             self.draw_popup();
             return;
         }
-        let old_rows = self.rows;
         self.rows = new_rows;
         self.cols = new_cols;
-        let (mut cur_r, mut cur_c) = self.vterm.cursor();
-        self.vterm.resize(self.term_rows(), self.cols);
-        cur_r = cur_r.min(self.term_rows().saturating_sub(1));
-        cur_c = cur_c.min(self.cols.saturating_sub(1));
-        let region = format!("\x1b[1;{}r", self.term_rows()).into_bytes();
+        let rows = self.rows.max(1);
+        let (cur_r, cur_c) = self.parser.resize(rows, self.cols);
+        let region = format!("\x1b[1;{rows}r").into_bytes();
         let cup = format!("\x1b[{};{}H", cur_r + 1, cur_c + 1).into_bytes();
-        let clear_old_bar = if !self.pure_mode && old_rows < self.rows {
-            format!("\x1b[{old_rows};1H\x1b[2K").into_bytes()
-        } else {
-            Vec::new()
-        };
-        self.vterm.feed(&region);
-        self.vterm.feed(&cup);
         let mut out = Vec::new();
         out.extend_from_slice(&region);
-        out.extend_from_slice(&clear_old_bar);
         out.extend_from_slice(&cup);
-        out.extend_from_slice(&self.draw_bar_bytes());
         self.write_out(&out);
         self.send_resize();
     }
@@ -438,8 +377,6 @@ impl Client {
     fn handle_stdin(&mut self, data: &[u8]) {
         if self.popup.is_some() {
             self.handle_popup_input(data);
-        } else if self.input_mode.is_some() {
-            self.handle_input_mode(data);
         } else {
             self.inbuf.extend_from_slice(data);
             self.process_normal_input(false);
@@ -447,7 +384,7 @@ impl Client {
     }
 
     fn flush_incomplete_input(&mut self) {
-        if self.input_mode.is_some() || self.inbuf.is_empty() {
+        if self.inbuf.is_empty() {
             return;
         }
         let buf = std::mem::take(&mut self.inbuf);
@@ -494,7 +431,7 @@ impl Client {
                     }
                     if kind == 0x0f {
                         pos += 1;
-                        self.open_popup();
+                        self.open_popup(false);
                         if self.popup.is_some() {
                             let rest = buf[pos..].to_vec();
                             if !rest.is_empty() {
@@ -526,7 +463,7 @@ impl Client {
                             if is_ctrl_t_token(&tok) {
                                 self.tm_mode = TmMode::Tab;
                             } else if is_ctrl_o_token(&tok) {
-                                self.open_popup();
+                                self.open_popup(false);
                                 opened_popup = true;
                             } else if !(Instant::now() < self.drop_responses_until
                                 && is_terminal_reply(&tok))
@@ -585,14 +522,6 @@ impl Client {
                         self.esc_deadline = None;
                         return;
                     }
-                    if self.input_mode.is_some() {
-                        let rest = buf[pos..].to_vec();
-                        if !rest.is_empty() {
-                            self.handle_input_mode(&rest);
-                        }
-                        self.esc_deadline = None;
-                        return;
-                    }
                     if !self.running {
                         return;
                     }
@@ -608,10 +537,22 @@ impl Client {
             return;
         }
         match tok {
-            b"\x1b[D" | b"\x1bOD" => self.switch_relative(-1),
-            b"\x1b[C" | b"\x1bOC" => self.switch_relative(1),
-            b"\x1b[A" | b"\x1bOA" => self.switch_relative(-1),
-            b"\x1b[B" | b"\x1bOB" => self.switch_relative(1),
+            b"\x1b[D" | b"\x1bOD" => {
+                self.tm_mode = TmMode::Normal;
+                self.switch_relative(-1);
+            },
+            b"\x1b[C" | b"\x1bOC" => {
+                self.tm_mode = TmMode::Normal;
+                self.switch_relative(1);
+            },
+            b"\x1b[A" | b"\x1bOA" => {
+                self.tm_mode = TmMode::Normal;
+                self.switch_relative(-1);
+            },
+            b"\x1b[B" | b"\x1bOB" => {
+                self.tm_mode = TmMode::Normal;
+                self.switch_relative(1);
+            },
             _ => {},
         }
     }
@@ -623,7 +564,7 @@ impl Client {
         }
         if b == 0x0f {
             self.tm_mode = TmMode::Normal;
-            self.open_popup();
+            self.open_popup(false);
             return;
         }
         if matches!(b, 0x03 | 0x0d | 0x0a) {
@@ -632,8 +573,14 @@ impl Client {
         }
         match self.tm_mode {
             TmMode::Tab => match b {
-                b'h' | b'k' => self.switch_relative(-1),
-                b'l' | b'j' => self.switch_relative(1),
+                b'h' | b'k' => {
+                    self.tm_mode = TmMode::Normal;
+                    self.switch_relative(-1);
+                },
+                b'l' | b'j' => {
+                    self.tm_mode = TmMode::Normal;
+                    self.switch_relative(1);
+                },
                 b'n' => {
                     self.tm_mode = TmMode::Normal;
                     let mut payload = Vec::with_capacity(2 + 64);
@@ -649,17 +596,11 @@ impl Client {
                 },
                 b'r' => {
                     self.tm_mode = TmMode::Normal;
-                    if self.active_id.is_some() {
-                        self.start_input_mode();
-                    }
+                    self.open_popup(true);
                 },
                 b'1'..=b'9' => {
                     self.tm_mode = TmMode::Normal;
                     self.switch_index((b - b'1') as usize);
-                },
-                b'z' => {
-                    self.tm_mode = TmMode::Normal;
-                    self.set_pure_mode(!self.pure_mode);
                 },
                 _ => {},
             },
@@ -727,7 +668,7 @@ impl Client {
         }
     }
 
-    fn open_popup(&mut self) {
+    fn open_popup(&mut self, edit: bool) {
         if let Some(updated) = refresh_session_info() {
             if !updated.is_empty() {
                 self.sessions = updated;
@@ -742,7 +683,16 @@ impl Client {
             .position(|s| Some(s.id) == self.active_id)
             .unwrap_or(0);
         let used_alt = !self.parser.alt_screen;
-        self.popup = Some(PopupState { selected, scroll: 0, used_alt });
+        let editing = if edit {
+            Some(InputMode {
+                chars: String::new(),
+                original: self.sessions[selected].name.clone(),
+                pending_utf8: Vec::new(),
+            })
+        } else {
+            None
+        };
+        self.popup = Some(PopupState { selected, scroll: 0, used_alt, editing });
         self.inbuf.clear();
         self.esc_deadline = None;
         self.adjust_popup_scroll();
@@ -825,6 +775,19 @@ impl Client {
             }
             out.extend_from_slice(b"\x1b[0m");
         }
+        if let Some(edit) = self.popup.as_ref().and_then(|p| p.editing.as_ref()) {
+            let y = (y0 + visible).min(self.rows.max(1));
+            let prompt = format!(" 重命名 {}: {}", edit.original, edit.chars);
+            let avail = self.cols.saturating_sub(1).max(1);
+            let shown = fit_suffix(&prompt, avail);
+            let pw = str_width(&shown);
+            let px = self.cols.saturating_sub(pw + 1) / 2;
+            out.extend_from_slice(format!("\x1b[{y};{}H", px + 1).as_bytes());
+            out.extend_from_slice(selected_style);
+            out.extend_from_slice(shown.as_bytes());
+            out.extend_from_slice(b"\x1b[7m \x1b[27m");
+            out.extend_from_slice(b"\x1b[0m");
+        }
         out.extend_from_slice(b"\x1b[0m");
         self.write_out(&out);
     }
@@ -863,16 +826,14 @@ impl Client {
             out.extend_from_slice(b"\x1b[?1049l\x1b[?25h");
             if self.popup_resized {
                 self.popup_resized = false;
-                let (mut cr, mut cc) = self.vterm.cursor();
-                cr = cr.min(self.term_rows().saturating_sub(1));
-                cc = cc.min(self.cols.saturating_sub(1));
-                let region = format!("\x1b[1;{}r", self.term_rows()).into_bytes();
+                let rows = self.rows.max(1);
+                let (cr, cc) = self.parser.cursor();
+                let cr = cr.min(rows.saturating_sub(1));
+                let cc = cc.min(self.cols.saturating_sub(1));
+                let region = format!("\x1b[1;{rows}r").into_bytes();
                 let cup = format!("\x1b[{};{}H", cr + 1, cc + 1).into_bytes();
-                self.vterm.feed(&region);
-                self.vterm.feed(&cup);
                 out.extend_from_slice(&region);
                 out.extend_from_slice(&cup);
-                out.extend_from_slice(&self.draw_bar_bytes());
             }
         } else {
             out.extend_from_slice(b"\x1b[?25h");
@@ -893,6 +854,10 @@ impl Client {
     }
 
     fn handle_popup_input(&mut self, data: &[u8]) {
+        if self.popup.as_ref().is_some_and(|p| p.editing.is_some()) {
+            self.handle_popup_edit_input(data);
+            return;
+        }
         self.inbuf.extend_from_slice(data);
         let buf = std::mem::take(&mut self.inbuf);
         let mut pos = 0usize;
@@ -963,9 +928,9 @@ impl Client {
                         return;
                     },
                     b'r' => {
-                        self.close_popup(None);
-                        if self.active_id.is_some() {
-                            self.start_input_mode();
+                        let idx = self.popup.as_ref().map(|p| p.selected).unwrap_or(0);
+                        if idx < self.sessions.len() {
+                            self.start_popup_rename_from_index(idx);
                         }
                         return;
                     },
@@ -975,30 +940,34 @@ impl Client {
         }
     }
 
-    fn start_input_mode(&mut self) {
-        if self.pure_mode {
-            self.set_pure_mode(false);
+    fn start_popup_rename_from_index(&mut self, index: usize) {
+        let Some(original) = self.sessions.get(index).map(|s| s.name.clone()) else {
+            return;
+        };
+        if let Some(popup) = self.popup.as_mut() {
+            popup.selected = index;
+            popup.editing = Some(InputMode {
+                chars: String::new(),
+                original,
+                pending_utf8: Vec::new(),
+            });
         }
-        let original = self.active_name();
-        self.input_mode = Some(InputMode {
-            chars: String::new(),
-            original,
-            pending_utf8: Vec::new(),
-        });
         self.inbuf.clear();
         self.esc_deadline = None;
-        self.draw_bar();
+        self.adjust_popup_scroll();
+        self.draw_popup();
     }
 
-    fn cancel_input_mode(&mut self) {
-        self.input_mode = None;
-        self.draw_bar();
-    }
-
-    fn submit_input_mode(&mut self) {
-        let Some(mode) = self.input_mode.take() else { return };
-        let name = mode.chars.trim().to_owned();
-        if let Some(sid) = self.active_id {
+    fn submit_popup_rename(&mut self) {
+        let Some((selected, edit)) = self
+            .popup
+            .as_mut()
+            .and_then(|p| p.editing.take().map(|e| (p.selected, e)))
+        else {
+            return;
+        };
+        let name = edit.chars.trim().to_owned();
+        if let Some(sid) = self.sessions.get(selected).map(|s| s.id) {
             if !name.is_empty() {
                 let nb = name.as_bytes();
                 let mut payload = Vec::with_capacity(4 + nb.len());
@@ -1007,14 +976,14 @@ impl Client {
                 self.send_msg(C_RENAME, &payload);
             }
         }
-        self.draw_bar();
+        self.close_popup(None);
     }
 
-    fn handle_input_mode(&mut self, data: &[u8]) {
+    fn handle_popup_edit_input(&mut self, data: &[u8]) {
         let mut changed = false;
         let mut i = 0usize;
         let n = data.len();
-        while i < n && self.input_mode.is_some() {
+        while i < n && self.popup.as_ref().is_some_and(|p| p.editing.is_some()) {
             let b = data[i];
             if b == 0x1b {
                 if i + 1 < n && (data[i + 1] == b'[' || data[i + 1] == b'O') {
@@ -1029,18 +998,21 @@ impl Client {
                     }
                     continue;
                 }
-                self.cancel_input_mode();
-                return;
+                if let Some(popup) = self.popup.as_mut() {
+                    popup.editing = None;
+                }
+                changed = true;
+                break;
             }
             match b {
                 0x0d | 0x0a => {
-                    self.submit_input_mode();
+                    self.submit_popup_rename();
                     return;
                 },
                 0x7f | 0x08 => {
-                    if let Some(mode) = self.input_mode.as_mut() {
-                        if !mode.chars.is_empty() {
-                            mode.chars.pop();
+                    if let Some(edit) = self.popup.as_mut().and_then(|p| p.editing.as_mut()) {
+                        if !edit.chars.is_empty() {
+                            edit.chars.pop();
                             changed = true;
                         }
                     }
@@ -1048,13 +1020,16 @@ impl Client {
                     continue;
                 },
                 0x03 => {
-                    self.cancel_input_mode();
-                    return;
+                    if let Some(popup) = self.popup.as_mut() {
+                        popup.editing = None;
+                    }
+                    changed = true;
+                    break;
                 },
                 0x15 => {
-                    if let Some(mode) = self.input_mode.as_mut() {
-                        if !mode.chars.is_empty() {
-                            mode.chars.clear();
+                    if let Some(edit) = self.popup.as_mut().and_then(|p| p.editing.as_mut()) {
+                        if !edit.chars.is_empty() {
+                            edit.chars.clear();
                             changed = true;
                         }
                     }
@@ -1066,16 +1041,16 @@ impl Client {
                     continue;
                 },
                 _ => {
-                    if let Some(mode) = self.input_mode.as_mut() {
-                        mode.pending_utf8.push(b);
+                    if let Some(edit) = self.popup.as_mut().and_then(|p| p.editing.as_mut()) {
+                        edit.pending_utf8.push(b);
                         loop {
-                            if mode.pending_utf8.is_empty() {
+                            if edit.pending_utf8.is_empty() {
                                 break;
                             }
-                            match std::str::from_utf8(&mode.pending_utf8) {
+                            match std::str::from_utf8(&edit.pending_utf8) {
                                 Ok(s) => {
-                                    mode.chars.push_str(s);
-                                    mode.pending_utf8.clear();
+                                    edit.chars.push_str(s);
+                                    edit.pending_utf8.clear();
                                     changed = true;
                                     break;
                                 },
@@ -1084,17 +1059,17 @@ impl Client {
                                     if valid > 0 {
                                         let s = unsafe {
                                             std::str::from_utf8_unchecked(
-                                                &mode.pending_utf8[..valid],
+                                                &edit.pending_utf8[..valid],
                                             )
                                         };
-                                        mode.chars.push_str(s);
+                                        edit.chars.push_str(s);
                                         changed = true;
-                                        mode.pending_utf8.drain(..valid);
+                                        edit.pending_utf8.drain(..valid);
                                         continue;
                                     }
                                     if let Some(err_len) = e.error_len() {
-                                        let n = err_len.min(mode.pending_utf8.len());
-                                        mode.pending_utf8.drain(..n);
+                                        let n = err_len.min(edit.pending_utf8.len());
+                                        edit.pending_utf8.drain(..n);
                                         continue;
                                     }
                                     break;
@@ -1106,8 +1081,8 @@ impl Client {
                 },
             }
         }
-        if changed && self.input_mode.is_some() {
-            self.draw_bar();
+        if changed {
+            self.draw_popup();
         }
     }
 
@@ -1115,16 +1090,6 @@ impl Client {
         match mtype {
             S_SESSIONS => {
                 self.sessions = parse_sessions(payload);
-                if !self.initialized {
-                    return;
-                }
-                if self.active_id.is_some()
-                    && self.sessions.iter().all(|s| Some(s.id) != self.active_id)
-                {
-                    // A history/exit message follows.
-                } else if !self.replaying {
-                    self.draw_bar();
-                }
             },
             S_HISTORY => {
                 if self.skip_history_once {
@@ -1132,7 +1097,7 @@ impl Client {
                     return;
                 }
                 if let Some((sid, data)) = parse_history(payload) {
-                    self.start_replay(sid, &data);
+                    self.begin_replay(sid, data);
                 }
             },
             S_OUTPUT => {
@@ -1158,39 +1123,52 @@ impl Client {
     }
 
     fn process_socket_data(&mut self) {
+        let mut buf = std::mem::take(&mut self.sock_buf);
         loop {
+            if self.replay.is_some() || !self.running {
+                break;
+            }
             let mut tmp = [0u8; 65536];
             match self.sock.read(&mut tmp) {
                 Ok(0) => {
                     self.running = false;
-                    return;
+                    break;
                 },
-                Ok(n) => self.sock_buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
                     self.running = false;
-                    return;
+                    break;
                 },
             }
-            while self.sock_buf.len() >= 8 {
-                let mtype = u32::from_be_bytes(self.sock_buf[0..4].try_into().unwrap());
-                let mlen = u32::from_be_bytes(self.sock_buf[4..8].try_into().unwrap()) as usize;
+            let mut consumed = 0usize;
+            while buf.len() - consumed >= 8 && self.replay.is_none() && self.running {
+                let mtype =
+                    u32::from_be_bytes(buf[consumed..consumed + 4].try_into().unwrap());
+                let mlen =
+                    u32::from_be_bytes(buf[consumed + 4..consumed + 8].try_into().unwrap())
+                        as usize;
                 if mlen > MAX_FRAME {
                     self.running = false;
-                    return;
-                }
-                if self.sock_buf.len() < 8 + mlen {
                     break;
                 }
-                let payload = self.sock_buf[8..8 + mlen].to_vec();
-                self.sock_buf.drain(..8 + mlen);
-                self.handle_message(mtype, &payload);
-                if !self.running {
-                    return;
+                if buf.len() - consumed < 8 + mlen {
+                    break;
                 }
+                let start = consumed + 8;
+                let end = start + mlen;
+                self.handle_message(mtype, &buf[start..end]);
+                consumed = end;
+            }
+            if consumed > 0 {
+                buf.drain(..consumed);
+            }
+            if self.replay.is_some() || !self.running {
+                break;
             }
         }
+        self.sock_buf = buf;
     }
 
     fn setup_terminal(&mut self) -> io::Result<()> {
@@ -1289,6 +1267,40 @@ impl Client {
                         break;
                     }
                     self.handle_stdin(&buf[..n as usize]);
+                }
+                continue;
+            }
+
+            if self.replay.is_some() {
+                let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+                let r = unsafe { libc::poll(&mut pfd, 1, 0) };
+                if r < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    self.running = false;
+                    break;
+                }
+                if r > 0 && pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    let mut buf = [0u8; 65536];
+                    let n = unsafe {
+                        libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    if n <= 0 {
+                        self.running = false;
+                        break;
+                    }
+                    self.handle_stdin(&buf[..n as usize]);
+                }
+                if self.popup.is_none() && self.replay.is_some() {
+                    self.process_replay();
+                    if self.replay.is_none() && self.running {
+                        self.process_socket_data();
+                        if !self.running {
+                            break;
+                        }
+                    }
                 }
                 continue;
             }
@@ -1448,7 +1460,7 @@ fn query_has_sessions() -> bool {
     }
 }
 
-pub fn run_client(initial_pure: bool, create_new: bool) -> i32 {
+pub fn run_client(create_new: bool) -> i32 {
     if unsafe { libc::isatty(0) } != 1 || unsafe { libc::isatty(1) } != 1 {
         eprintln!("tm 需要在终端中运行");
         return 1;
@@ -1463,7 +1475,7 @@ pub fn run_client(initial_pure: bool, create_new: bool) -> i32 {
     let create_after_attach = create_new && query_has_sessions();
     SIGNAL_WINCH.store(false, Ordering::SeqCst);
     SIGNAL_STOP.store(false, Ordering::SeqCst);
-    let mut client = Client::new(sock, initial_pure);
+    let mut client = Client::new(sock);
     client.skip_history_once = create_after_attach;
     if let Err(e) = client.setup_terminal() {
         eprintln!("tm: {e}");
@@ -1479,9 +1491,6 @@ pub fn run_client(initial_pure: bool, create_new: bool) -> i32 {
     payload.extend_from_slice(&(client.cols as u32).to_be_bytes());
     payload.extend_from_slice(&cwd_bytes());
     client.send_msg(C_ATTACH, &payload);
-    if initial_pure {
-        client.send_resize();
-    }
     if create_after_attach {
         let mut npayload = Vec::with_capacity(2 + 64);
         npayload.extend_from_slice(&0u16.to_be_bytes());

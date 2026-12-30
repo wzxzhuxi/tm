@@ -65,25 +65,39 @@ impl History {
         }
     }
 
-    fn snapshot(&self) -> Vec<u8> {
+    fn parts(&self) -> (&[u8], &[u8]) {
         if self.size == 0 {
-            return Vec::new();
+            return (&[], &[]);
         }
-        let mut data = if self.start + self.size <= self.cap {
-            self.buf[self.start..self.start + self.size].to_vec()
-        } else {
-            let mut v = self.buf[self.start..].to_vec();
-            v.extend_from_slice(&self.buf[..self.size - (self.cap - self.start)]);
-            v
-        };
+        let first_len = (self.cap - self.start).min(self.size);
+        let mut p1: &[u8] = &self.buf[self.start..self.start + first_len];
+        let mut p2: &[u8] =
+            if self.size > first_len { &self.buf[..self.size - first_len] } else { &[] };
         if self.wrapped {
-            if let Some(pos) = data.iter().position(|&b| b == b'\n') {
-                data.drain(..=pos);
+            if let Some(pos) = p1.iter().position(|&b| b == b'\n') {
+                p1 = &p1[pos + 1..];
+            } else if let Some(pos) = p2.iter().position(|&b| b == b'\n') {
+                p1 = &p1[p1.len()..];
+                p2 = &p2[pos + 1..];
             } else {
-                data.clear();
+                p1 = &p1[p1.len()..];
+                p2 = &p2[p2.len()..];
             }
         }
-        data
+        (p1, p2)
+    }
+
+    fn snapshot_frame(&self, sid: u32) -> Vec<u8> {
+        let (p1, p2) = self.parts();
+        let dlen = p1.len() + p2.len();
+        let mut out = Vec::with_capacity(8 + 8 + dlen);
+        out.extend_from_slice(&S_HISTORY.to_be_bytes());
+        out.extend_from_slice(&((8 + dlen) as u32).to_be_bytes());
+        out.extend_from_slice(&sid.to_be_bytes());
+        out.extend_from_slice(&(dlen as u32).to_be_bytes());
+        out.extend_from_slice(p1);
+        out.extend_from_slice(p2);
+        out
     }
 }
 
@@ -107,7 +121,6 @@ struct DClient {
     active_id: Option<u32>,
     rows: usize,
     cols: usize,
-    pure: bool,
     closing: bool,
 }
 
@@ -134,14 +147,6 @@ fn describe_process(sess: &Session) -> String {
         pgid = sess.pid;
     }
     describe_pgid(pgid)
-}
-
-fn content_rows(rows: usize, pure: bool) -> usize {
-    if pure {
-        rows.max(1)
-    } else {
-        rows.saturating_sub(1).max(1)
-    }
 }
 
 impl Daemon {
@@ -430,25 +435,25 @@ impl Daemon {
     }
 
     fn activate(&mut self, fd: RawFd, sid: u32, announce: bool) {
-        let Some((rows, cols, pure)) =
-            self.clients.get(&fd).map(|c| (c.rows, c.cols, c.pure))
-        else {
+        let Some((rows, cols)) = self.clients.get(&fd).map(|c| (c.rows, c.cols)) else {
             return;
         };
-        let Some(snapshot) = self.sessions.get(&sid).map(|s| s.history.snapshot()) else {
+        let Some(history_frame) =
+            self.sessions.get(&sid).map(|s| s.history.snapshot_frame(sid))
+        else {
             return;
         };
         if let Some(client) = self.clients.get_mut(&fd) {
             client.active_id = Some(sid);
         }
         self.last_active = Some(sid);
-        self.resize_session(sid, content_rows(rows, pure), cols);
+        self.resize_session(sid, rows, cols);
         let sessions_payload = if announce { Some(self.sessions_payload()) } else { None };
         if let Some(client) = self.clients.get_mut(&fd) {
             if let Some(payload) = sessions_payload {
                 client.outq.push_back(pack_msg(S_SESSIONS, &payload));
             }
-            client.outq.push_back(pack_msg(S_HISTORY, &history_payload(sid, &snapshot)));
+            client.outq.push_back(history_frame);
         }
         self.flush_client(fd);
     }
@@ -508,24 +513,26 @@ impl Daemon {
             let fallback = self.fallback_session(sid);
             match fallback {
                 Some(fb) => {
-                    let (rows, cols, pure) = self
+                    let (rows, cols) = self
                         .clients
                         .get(&fd)
-                        .map(|c| (c.rows, c.cols, c.pure))
-                        .unwrap_or((24, 80, false));
+                        .map(|c| (c.rows, c.cols))
+                        .unwrap_or((24, 80));
                     if let Some(c) = self.clients.get_mut(&fd) {
                         c.active_id = Some(fb);
                     }
                     self.last_active = Some(fb);
-                    self.resize_session(fb, content_rows(rows, pure), cols);
-                    let snapshot = self
+                    self.resize_session(fb, rows, cols);
+                    let history_frame = self
                         .sessions
                         .get(&fb)
-                        .map(|s| s.history.snapshot())
-                        .unwrap_or_default();
+                        .map(|s| s.history.snapshot_frame(fb))
+                        .unwrap_or_else(|| {
+                            pack_msg(S_HISTORY, &history_payload(fb, &[]))
+                        });
                     if let Some(c) = self.clients.get_mut(&fd) {
                         c.outq.push_back(pack_msg(S_SESSIONS, &payload));
-                        c.outq.push_back(pack_msg(S_HISTORY, &history_payload(fb, &snapshot)));
+                        c.outq.push_back(history_frame);
                     }
                     self.flush_client(fd);
                 },
@@ -597,55 +604,65 @@ impl Daemon {
     }
 
     fn broadcast_output(&mut self, sid: u32, data: &[u8]) {
-        let mut payload = Vec::with_capacity(4 + data.len());
-        payload.extend_from_slice(&sid.to_be_bytes());
-        payload.extend_from_slice(data);
         let fds: Vec<RawFd> = self
             .clients
             .iter()
             .filter(|(_, c)| c.active_id == Some(sid) && !c.closing)
             .map(|(fd, _)| *fd)
             .collect();
+        if fds.is_empty() {
+            return;
+        }
+        let mut frame = Vec::with_capacity(8 + 4 + data.len());
+        frame.extend_from_slice(&S_OUTPUT.to_be_bytes());
+        frame.extend_from_slice(&((4 + data.len()) as u32).to_be_bytes());
+        frame.extend_from_slice(&sid.to_be_bytes());
+        frame.extend_from_slice(data);
+        if fds.len() == 1 {
+            let fd = fds[0];
+            if let Some(client) = self.clients.get_mut(&fd) {
+                client.outq.push_back(frame);
+            }
+            self.flush_client(fd);
+            return;
+        }
         for fd in fds {
             if let Some(client) = self.clients.get_mut(&fd) {
-                client.outq.push_back(pack_msg(S_OUTPUT, &payload));
+                client.outq.push_back(frame.clone());
             }
             self.flush_client(fd);
         }
     }
 
     fn on_session_read(&mut self, sid: u32) {
-        loop {
-            let res = {
-                let Some(sess) = self.sessions.get_mut(&sid) else { return };
-                let mut buf = [0u8; 65536];
-                let n = unsafe {
+        const MAX_CHUNKS: usize = 16;
+        let mut buf = [0u8; 65536];
+        for _ in 0..MAX_CHUNKS {
+            let n = {
+                let Some(sess) = self.sessions.get(&sid) else { return };
+                unsafe {
                     libc::read(sess.master, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                };
-                if n > 0 {
-                    let data = buf[..n as usize].to_vec();
-                    sess.history.append(&data);
-                    Ok(data)
-                } else if n == 0 {
-                    Err(true)
-                } else {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::WouldBlock {
-                        Err(false)
-                    } else if err.raw_os_error() == Some(libc::EINTR) {
-                        continue;
-                    } else {
-                        Err(true)
-                    }
                 }
             };
-            match res {
-                Ok(data) => self.broadcast_output(sid, &data),
-                Err(true) => {
-                    self.remove_session(sid, false);
-                    return;
-                },
-                Err(false) => break,
+            if n > 0 {
+                let data = &buf[..n as usize];
+                if let Some(sess) = self.sessions.get_mut(&sid) {
+                    sess.history.append(data);
+                }
+                self.broadcast_output(sid, data);
+            } else if n == 0 {
+                self.remove_session(sid, false);
+                return;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                self.remove_session(sid, false);
+                return;
             }
         }
     }
@@ -743,12 +760,7 @@ impl Daemon {
                     client.cols = cols;
                 }
                 if self.sessions.is_empty() {
-                    let _ = self.create_session(
-                        "",
-                        &cwd,
-                        content_rows(rows, false),
-                        cols.max(2),
-                    );
+                    let _ = self.create_session("", &cwd, rows.max(1), cols.max(2));
                 }
                 let sid = if let Some(last) = self.last_active {
                     if self.sessions.contains_key(&last) {
@@ -789,15 +801,13 @@ impl Daemon {
                 if payload.len() >= 8 {
                     let rows = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
                     let cols = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
-                    let pure = payload.get(8).copied().unwrap_or(0) != 0;
                     let active = self.clients.get(&fd).and_then(|c| c.active_id);
                     if let Some(client) = self.clients.get_mut(&fd) {
                         client.rows = rows;
                         client.cols = cols;
-                        client.pure = pure;
                     }
                     if let Some(sid) = active {
-                        self.resize_session(sid, content_rows(rows, pure), cols);
+                        self.resize_session(sid, rows, cols);
                     }
                 }
             },
@@ -812,11 +822,11 @@ impl Daemon {
                 } else {
                     (String::new(), home_dir().to_string_lossy().into_owned())
                 };
-                let (rows, cols, old_active, pure) = self
+                let (rows, cols, old_active) = self
                     .clients
                     .get(&fd)
-                    .map(|c| (c.rows, c.cols, c.active_id, c.pure))
-                    .unwrap_or((24, 80, None, false));
+                    .map(|c| (c.rows, c.cols, c.active_id))
+                    .unwrap_or((24, 80, None));
                 let mut cwd = cwd;
                 if let Some(old_sid) = old_active {
                     if let Some(old) = self.sessions.get(&old_sid) {
@@ -827,12 +837,7 @@ impl Daemon {
                         }
                     }
                 }
-                if let Ok(sid) = self.create_session(
-                    &name,
-                    &cwd,
-                    content_rows(rows, pure),
-                    cols.max(2),
-                ) {
+                if let Ok(sid) = self.create_session(&name, &cwd, rows.max(1), cols.max(2)) {
                     self.queue_sessions_all();
                     self.activate(fd, sid, false);
                 }
@@ -930,7 +935,6 @@ impl Daemon {
                             active_id: None,
                             rows: 24,
                             cols: 80,
-                            pure: false,
                             closing: false,
                         },
                     );
