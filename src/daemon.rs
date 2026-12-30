@@ -831,21 +831,11 @@ impl Daemon {
                 } else {
                     (String::new(), home_dir().to_string_lossy().into_owned())
                 };
-                let (rows, cols, old_active) = self
+                let (rows, cols) = self
                     .clients
                     .get(&fd)
-                    .map(|c| (c.rows, c.cols, c.active_id))
-                    .unwrap_or((24, 80, None));
-                let mut cwd = cwd;
-                if let Some(old_sid) = old_active {
-                    if let Some(old) = self.sessions.get(&old_sid) {
-                        if let Ok(path) = fs::read_link(format!("/proc/{}/cwd", old.pid)) {
-                            if path.is_dir() {
-                                cwd = path.to_string_lossy().into_owned();
-                            }
-                        }
-                    }
-                }
+                    .map(|c| (c.rows, c.cols))
+                    .unwrap_or((24, 80));
                 if let Ok(sid) = self.create_session(&name, &cwd, rows.max(1), cols.max(2)) {
                     self.queue_sessions_all();
                     self.activate(fd, sid, false);
