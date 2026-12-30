@@ -1,4 +1,5 @@
 use std::env;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -34,13 +35,6 @@ struct PopupState {
     selected: usize,
     scroll: usize,
     used_alt: bool,
-}
-
-fn popup_line(out: &mut Vec<u8>, row: usize, col: usize, style: &[u8], line: &str) {
-    out.extend_from_slice(format!("\x1b[{row};{col}H").as_bytes());
-    out.extend_from_slice(style);
-    out.extend_from_slice(line.as_bytes());
-    out.extend_from_slice(b"\x1b[0m");
 }
 
 fn is_ctrl_t_token(tok: &[u8]) -> bool {
@@ -735,6 +729,11 @@ impl Client {
     }
 
     fn open_popup(&mut self) {
+        if let Some(updated) = refresh_session_info() {
+            if !updated.is_empty() {
+                self.sessions = updated;
+            }
+        }
         if self.sessions.is_empty() {
             return;
         }
@@ -772,31 +771,60 @@ impl Client {
             let popup = self.popup.as_ref().unwrap();
             (popup.selected, popup.scroll)
         };
-        let max_name = self
-            .sessions
-            .iter()
-            .skip(scroll)
-            .take(visible)
-            .map(|s| str_width(&s.name))
-            .max()
-            .unwrap_or(0);
-        let w = (max_name + 2).max(2).min(self.cols.max(2)).min(self.cols);
-        let inner = w.saturating_sub(2);
+        let visible_sessions = &self.sessions[scroll.min(n)..(scroll + visible).min(n)];
+        let max_name = visible_sessions.iter().map(|s| str_width(&s.name)).max().unwrap_or(0);
+        let max_proc = visible_sessions.iter().map(|s| str_width(&s.proc)).max().unwrap_or(0);
+        let has_proc = max_proc > 0;
+        let max_total = self.cols.max(2);
+        let desired = 1 + max_name + if has_proc { 2 + max_proc } else { 0 };
+        let w = desired.min(max_total).max(2);
+        let name_col = max_name.min(w.saturating_sub(1));
+        let proc_avail = if has_proc { w.saturating_sub(1 + name_col + 2) } else { 0 };
         let x0 = self.cols.saturating_sub(w) / 2 + 1;
         let y0 = self.rows.saturating_sub(visible) / 2 + 1;
-        let normal_style: &[u8] = b"\x1b[0;38;2;216;222;233m";
+        let name_style: &[u8] = b"\x1b[0;38;2;216;222;233m";
+        let proc_style: &[u8] = b"\x1b[0;38;2;129;161;193m";
         let selected_style: &[u8] = b"\x1b[1;38;2;46;52;64;48;2;136;192;208m";
 
         for i in 0..visible {
             let Some(sess) = self.sessions.get(scroll + i) else { break };
-            let name = truncate_to_width(&sess.name, inner);
-            let mut text = format!(" {name}");
-            let tw = str_width(&text);
-            if tw < w {
-                text.push_str(&" ".repeat(w - tw));
+            let name = truncate_to_width(&sess.name, name_col);
+            let mut name_part = format!(" {name}");
+            let npw = str_width(&name_part);
+            if npw < 1 + name_col {
+                name_part.push_str(&" ".repeat(1 + name_col - npw));
             }
-            let style = if scroll + i == selected { selected_style } else { normal_style };
-            popup_line(&mut out, y0 + i, x0, style, &text);
+            let mut proc_part = String::new();
+            if proc_avail > 0 {
+                let proc_text = truncate_to_width(&sess.proc, proc_avail);
+                proc_part.push_str("  ");
+                proc_part.push_str(&proc_text);
+                let ppw = 2 + str_width(&proc_text);
+                if ppw < 2 + proc_avail {
+                    proc_part.push_str(&" ".repeat(2 + proc_avail - ppw));
+                }
+            }
+            let mut row = name_part.clone();
+            row.push_str(&proc_part);
+            let rw = str_width(&row);
+            if rw < w {
+                row.push_str(&" ".repeat(w - rw));
+            }
+            out.extend_from_slice(format!("\x1b[{};{}H", y0 + i, x0).as_bytes());
+            if scroll + i == selected {
+                out.extend_from_slice(selected_style);
+                out.extend_from_slice(row.as_bytes());
+            } else {
+                out.extend_from_slice(name_style);
+                out.extend_from_slice(name_part.as_bytes());
+                out.extend_from_slice(proc_style);
+                out.extend_from_slice(proc_part.as_bytes());
+                let used = str_width(&name_part) + str_width(&proc_part);
+                if used < w {
+                    out.extend_from_slice(b" ".repeat(w - used).as_slice());
+                }
+            }
+            out.extend_from_slice(b"\x1b[0m");
         }
         out.extend_from_slice(b"\x1b[0m");
         self.write_out(&out);
@@ -1309,6 +1337,103 @@ impl Client {
             }
         }
     }
+}
+
+fn peer_pid(sock: &UnixStream) -> Option<i32> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let r = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if r == 0 {
+        Some(cred.pid)
+    } else {
+        None
+    }
+}
+
+fn fallback_proc_map(daemon_pid: i32, sessions: &[SessionInfo]) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    let Ok(entries) = fs::read_dir("/proc") else { return map };
+    let mut shell_by_name: HashMap<String, i32> = HashMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Ok(pid) = name.to_string_lossy().parse::<i32>() else { continue };
+        let Some((ppid, _)) = proc_stat_ppid_tpgid(pid) else { continue };
+        if ppid != daemon_pid {
+            continue;
+        }
+        let env = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        for part in env.split(|&b| b == 0) {
+            if let Some(rest) = part.strip_prefix(b"TM_SESSION=") {
+                shell_by_name.insert(String::from_utf8_lossy(rest).into_owned(), pid);
+            }
+        }
+    }
+    for s in sessions {
+        let Some(&shell_pid) = shell_by_name.get(&s.name) else { continue };
+        let (_, tpgid) = proc_stat_ppid_tpgid(shell_pid).unwrap_or((0, 0));
+        let target = if tpgid > 0 { tpgid } else { shell_pid };
+        let desc = describe_pgid(target);
+        if !desc.is_empty() {
+            map.insert(s.id, desc);
+        }
+    }
+    map
+}
+
+fn refresh_session_info() -> Option<Vec<SessionInfo>> {
+    let mut sock = UnixStream::connect(sock_path()).ok()?;
+    let daemon_pid = peer_pid(&sock);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+    sock.write_all(&pack_msg(C_LIST, &[])).ok()?;
+    let mut sessions: Option<Vec<SessionInfo>> = None;
+    let mut procs = None;
+    loop {
+        match recv_frame_blocking(&mut sock) {
+            Ok((S_SESSIONS, payload)) => {
+                sessions = Some(parse_sessions(&payload));
+                if procs.is_some() {
+                    break;
+                }
+            },
+            Ok((S_PROCESS, payload)) => {
+                procs = Some(parse_proc_info(&payload));
+                if sessions.is_some() {
+                    break;
+                }
+            },
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    let mut list = sessions?;
+    if let Some(map) = procs {
+        for s in &mut list {
+            if let Some(proc) = map.get(&s.id) {
+                s.proc = proc.clone();
+            }
+        }
+    }
+    if list.iter().any(|s| s.proc.is_empty()) {
+        if let Some(daemon_pid) = daemon_pid {
+            let fallback = fallback_proc_map(daemon_pid, &list);
+            for s in &mut list {
+                if s.proc.is_empty() {
+                    if let Some(proc) = fallback.get(&s.id) {
+                        s.proc = proc.clone();
+                    }
+                }
+            }
+        }
+    }
+    Some(list)
 }
 
 fn query_has_sessions() -> bool {

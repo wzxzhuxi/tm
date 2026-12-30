@@ -128,6 +128,14 @@ enum Source {
     Session(u32),
 }
 
+fn describe_process(sess: &Session) -> String {
+    let mut pgid = unsafe { libc::tcgetpgrp(sess.master) };
+    if pgid <= 0 {
+        pgid = sess.pid;
+    }
+    describe_pgid(pgid)
+}
+
 fn content_rows(rows: usize, pure: bool) -> usize {
     if pure {
         rows.max(1)
@@ -310,6 +318,23 @@ impl Daemon {
             .filter_map(|sid| self.sessions.get(sid).map(|s| (*sid, s.name.clone())))
             .collect();
         paint_sessions(&list)
+    }
+
+    fn session_proc_payload(&self) -> Vec<u8> {
+        let list: Vec<(u32, String)> = self
+            .order
+            .iter()
+            .filter_map(|sid| self.sessions.get(sid).map(|s| (*sid, describe_process(s))))
+            .collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(&(list.len() as u32).to_be_bytes());
+        for (sid, desc) in list {
+            let b = desc.as_bytes();
+            out.extend_from_slice(&sid.to_be_bytes());
+            out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            out.extend_from_slice(b);
+        }
+        out
     }
 
     fn queue_client(&mut self, fd: RawFd, mtype: u32, payload: &[u8]) {
@@ -830,8 +855,10 @@ impl Daemon {
             },
             C_LIST => {
                 let payload = self.sessions_payload();
+                let proc_payload = self.session_proc_payload();
                 if let Some(client) = self.clients.get_mut(&fd) {
                     client.outq.push_back(pack_msg(S_SESSIONS, &payload));
+                    client.outq.push_back(pack_msg(S_PROCESS, &proc_payload));
                     client.closing = true;
                 }
                 self.flush_client(fd);

@@ -3,6 +3,7 @@ mod daemon;
 mod term;
 mod vterm;
 
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -34,6 +35,7 @@ pub const S_OUTPUT: u32 = 102;
 pub const S_EXIT: u32 = 103;
 pub const S_ERROR: u32 = 104;
 pub const S_TEXT: u32 = 105;
+pub const S_PROCESS: u32 = 106;
 
 pub const HELP: &str = "用法: tm [命令]
 
@@ -64,6 +66,7 @@ Alacritty 原生搜索和 Kitty 图片协议均保持透传。
 pub struct SessionInfo {
     pub id: u32,
     pub name: String,
+    pub proc: String,
 }
 
 pub fn home_dir() -> PathBuf {
@@ -93,6 +96,67 @@ pub fn history_limit() -> usize {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| *v >= 1024)
         .unwrap_or(4 * 1024 * 1024)
+}
+
+pub fn proc_stat_ppid_tpgid(pid: i32) -> Option<(i32, i32)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let rest = &stat[close + 1..];
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let state = *fields.first()?;
+    let _ = state;
+    let ppid: i32 = fields.get(1)?.parse().ok()?;
+    let tpgid: i32 = fields.get(5)?.parse().ok()?;
+    Some((ppid, tpgid))
+}
+
+pub fn describe_pgid(pgid: i32) -> String {
+    if pgid <= 0 {
+        return String::new();
+    }
+    let base = format!("/proc/{pgid}");
+    if let Ok(cmdline) = fs::read(format!("{base}/cmdline")) {
+        let args: Vec<String> = cmdline
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect();
+        if let Some(first) = args.first() {
+            let mut name = first
+                .rsplit('/')
+                .next()
+                .unwrap_or(first)
+                .trim_start_matches('-')
+                .to_string();
+            if name.is_empty() {
+                name = first.clone();
+            }
+            let mut text = name;
+            for arg in args.iter().skip(1) {
+                text.push(' ');
+                text.push_str(arg);
+                if text.chars().count() >= 48 {
+                    break;
+                }
+            }
+            let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+            let cleaned = cleaned.trim();
+            if !cleaned.is_empty() {
+                let mut out: String = cleaned.chars().take(48).collect();
+                if cleaned.chars().count() > 48 {
+                    out.push('…');
+                }
+                return out;
+            }
+        }
+    }
+    if let Ok(comm) = fs::read_to_string(format!("{base}/comm")) {
+        let c = comm.trim();
+        if !c.is_empty() {
+            return c.to_owned();
+        }
+    }
+    String::new()
 }
 
 pub fn log_daemon(msg: &str) {
@@ -170,9 +234,33 @@ pub fn parse_sessions(payload: &[u8]) -> Vec<SessionInfo> {
         }
         let name = String::from_utf8_lossy(&payload[pos..pos + nlen]).into_owned();
         pos += nlen;
-        out.push(SessionInfo { id: sid, name });
+        out.push(SessionInfo { id: sid, name, proc: String::new() });
     }
     out
+}
+
+pub fn parse_proc_info(payload: &[u8]) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    if payload.len() < 4 {
+        return map;
+    }
+    let count = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let mut pos = 4usize;
+    for _ in 0..count {
+        if pos + 8 > payload.len() {
+            break;
+        }
+        let sid = u32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
+        let plen = u32::from_be_bytes(payload[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if pos + plen > payload.len() {
+            break;
+        }
+        let proc = String::from_utf8_lossy(&payload[pos..pos + plen]).into_owned();
+        pos += plen;
+        map.insert(sid, proc);
+    }
+    map
 }
 
 pub fn history_payload(sid: u32, data: &[u8]) -> Vec<u8> {
