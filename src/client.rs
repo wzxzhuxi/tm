@@ -169,7 +169,7 @@ pub struct Client {
 impl Client {
     fn new(sock: UnixStream, pure_mode: bool) -> Self {
         let (rows, cols) = get_term_size();
-        let content_rows = if pure_mode { rows.saturating_sub(1).max(1) } else { rows.saturating_sub(2).max(1) };
+        let content_rows = if pure_mode { rows.max(1) } else { rows.saturating_sub(1).max(1) };
         Self {
             sock,
             rows,
@@ -199,9 +199,9 @@ impl Client {
 
     fn term_rows(&self) -> usize {
         if self.pure_mode {
-            self.rows.saturating_sub(1).max(1)
+            self.rows.max(1)
         } else {
-            self.rows.saturating_sub(2).max(1)
+            self.rows.saturating_sub(1).max(1)
         }
     }
 
@@ -228,8 +228,7 @@ impl Client {
         self.vterm.feed(&cup);
         let mut out = Vec::new();
         out.extend_from_slice(&region);
-        if pure && self.rows >= 2 {
-            out.extend_from_slice(format!("\x1b[{};1H\x1b[2K", self.rows - 1).as_bytes());
+        if pure {
             out.extend_from_slice(format!("\x1b[{};1H\x1b[2K", self.rows).as_bytes());
         }
         out.extend_from_slice(&cup);

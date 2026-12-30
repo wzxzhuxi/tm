@@ -561,14 +561,11 @@ impl BarRenderer {
         sgr: &SGRState,
     ) -> Vec<u8> {
         let (mut cur_r, mut cur_c) = cursor;
-        cur_r = cur_r.min(rows.saturating_sub(3));
+        cur_r = cur_r.min(rows.saturating_sub(2));
         cur_c = cur_c.min(cols.saturating_sub(1));
 
         let mut out = Vec::new();
         out.extend_from_slice(b"\x1b[0m\x1b[49m");
-        if rows > 2 {
-            out.extend_from_slice(format!("\x1b[{};1H\x1b[K", rows - 1).as_bytes());
-        }
         out.extend_from_slice(format!("\x1b[{rows};1H").as_bytes());
         out.extend_from_slice(Self::BAR_BG);
 
