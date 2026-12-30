@@ -156,6 +156,7 @@ pub struct Client {
     pure_mode: bool,
     popup: Option<PopupState>,
     popup_resized: bool,
+    skip_history_once: bool,
     running: bool,
     replaying: bool,
     cleaned: bool,
@@ -186,6 +187,7 @@ impl Client {
             pure_mode,
             popup: None,
             popup_resized: false,
+            skip_history_once: false,
             running: true,
             replaying: false,
             cleaned: false,
@@ -1098,6 +1100,10 @@ impl Client {
                 }
             },
             S_HISTORY => {
+                if self.skip_history_once {
+                    self.skip_history_once = false;
+                    return;
+                }
                 if let Some((sid, data)) = parse_history(payload) {
                     self.start_replay(sid, &data);
                 }
@@ -1305,7 +1311,19 @@ impl Client {
     }
 }
 
-pub fn run_client(initial_pure: bool) -> i32 {
+fn query_has_sessions() -> bool {
+    let Ok(mut sock) = UnixStream::connect(sock_path()) else { return false };
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+    if sock.write_all(&pack_msg(C_LIST, &[])).is_err() {
+        return false;
+    }
+    match recv_frame_blocking(&mut sock) {
+        Ok((S_SESSIONS, payload)) => !parse_sessions(&payload).is_empty(),
+        _ => false,
+    }
+}
+
+pub fn run_client(initial_pure: bool, create_new: bool) -> i32 {
     if unsafe { libc::isatty(0) } != 1 || unsafe { libc::isatty(1) } != 1 {
         eprintln!("tm 需要在终端中运行");
         return 1;
@@ -1317,9 +1335,11 @@ pub fn run_client(initial_pure: bool) -> i32 {
             return 1;
         },
     };
+    let create_after_attach = create_new && query_has_sessions();
     SIGNAL_WINCH.store(false, Ordering::SeqCst);
     SIGNAL_STOP.store(false, Ordering::SeqCst);
     let mut client = Client::new(sock, initial_pure);
+    client.skip_history_once = create_after_attach;
     if let Err(e) = client.setup_terminal() {
         eprintln!("tm: {e}");
         return 1;
@@ -1336,6 +1356,12 @@ pub fn run_client(initial_pure: bool) -> i32 {
     client.send_msg(C_ATTACH, &payload);
     if initial_pure {
         client.send_resize();
+    }
+    if create_after_attach {
+        let mut npayload = Vec::with_capacity(2 + 64);
+        npayload.extend_from_slice(&0u16.to_be_bytes());
+        npayload.extend_from_slice(&cwd_bytes());
+        client.send_msg(C_NEW, &npayload);
     }
     if client.running {
         client.run_loop();

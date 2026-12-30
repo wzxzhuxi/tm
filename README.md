@@ -73,6 +73,7 @@ cargo install --path .
 
 ```bash
 tm                 # 打开终端会话管理器（默认纯净模式）
+tm new             # 新建并进入一个新会话（默认纯净模式）
 tm --bar           # 打开并显示底边栏
 tm --pure          # 以纯净模式打开（隐藏底边栏）
 tm ls              # 列出会话
