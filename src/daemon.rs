@@ -7,8 +7,10 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::*;
 
@@ -108,7 +110,7 @@ struct Session {
     master: RawFd,
     rows: usize,
     cols: usize,
-    _cwd: String,
+    cwd: String,
     history: History,
     outbuf: Vec<u8>,
 }
@@ -131,7 +133,95 @@ struct Daemon {
     clients: HashMap<RawFd, DClient>,
     next_id: u32,
     last_active: Option<u32>,
+    state_file: PathBuf,
+    last_saved: Vec<u8>,
+    preserved: Vec<(String, String)>,
+    state_frozen: bool,
+    restore_enabled: bool,
+    dirty: bool,
+    next_persist: Instant,
     _lock_file: File,
+}
+
+struct RestoreSnapshot {
+    entries: Vec<(String, String)>,
+    active: Option<usize>,
+}
+
+const STATE_MAGIC: &[u8; 4] = b"TMS1";
+const MAX_STATE_SESSIONS: usize = 1024;
+
+fn sessions_state_path(instance: Option<&str>) -> PathBuf {
+    cache_dir().join(match instance {
+        Some(k) => format!("sessions-{k}.state"),
+        None => "sessions.state".to_owned(),
+    })
+}
+
+fn daemon_lock_path(instance: &str) -> PathBuf {
+    if instance.is_empty() {
+        cache_dir().join("daemon.lock")
+    } else {
+        cache_dir().join(format!("daemon-{instance}.lock"))
+    }
+}
+
+fn daemon_lock_is_live(instance: &str) -> bool {
+    let path = daemon_lock_path(instance);
+    let Ok(f) = OpenOptions::new().read(true).write(true).open(&path) else {
+        return false;
+    };
+    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if r == 0 {
+        let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        false
+    } else {
+        true
+    }
+}
+
+fn claim_restore_snapshot(own_path: &Path) -> Option<RestoreSnapshot> {
+    if let Ok(data) = fs::read(own_path) {
+        if let Some(snap) = Daemon::decode_state(&data) {
+            return Some(snap);
+        }
+    }
+    let dir = cache_dir();
+    let Ok(rd) = fs::read_dir(&dir) else { return None };
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf, String)> = Vec::new();
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        let key = if fname == "sessions.state" {
+            String::new()
+        } else if let Some(rest) =
+            fname.strip_prefix("sessions-").and_then(|s| s.strip_suffix(".state"))
+        {
+            rest.to_owned()
+        } else {
+            continue;
+        };
+        let path = entry.path();
+        if path == own_path {
+            continue;
+        }
+        let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        candidates.push((mtime, path, key));
+    }
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    for (_, path, key) in candidates {
+        if daemon_lock_is_live(&key) {
+            continue;
+        }
+        let Ok(data) = fs::read(&path) else { continue };
+        let Some(snap) = Daemon::decode_state(&data) else { continue };
+        if fs::rename(&path, own_path).is_err() {
+            continue;
+        }
+        let _ = fs::set_permissions(own_path, fs::Permissions::from_mode(0o600));
+        return Some(snap);
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +246,198 @@ fn describe_path(sess: &Session) -> String {
 }
 
 impl Daemon {
+    fn encode_state(&self) -> Vec<u8> {
+        let mut entries: Vec<(String, String)> = self
+            .order
+            .iter()
+            .filter_map(|sid| {
+                self.sessions.get(sid).map(|s| {
+                    let mut cwd = describe_path(s);
+                    if cwd.is_empty() {
+                        cwd = s.cwd.clone();
+                    }
+                    (s.name.clone(), cwd)
+                })
+            })
+            .collect();
+        for (name, cwd) in &self.preserved {
+            entries.push((name.clone(), cwd.clone()));
+        }
+        let active_idx =
+            self.last_active.and_then(|sid| self.order.iter().position(|s| *s == sid));
+        let mut out = Vec::new();
+        out.extend_from_slice(STATE_MAGIC);
+        out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        out.extend_from_slice(&active_idx.map(|i| i as u32).unwrap_or(u32::MAX).to_be_bytes());
+        for (name, cwd) in entries {
+            let nb = name.as_bytes();
+            out.extend_from_slice(&(nb.len() as u32).to_be_bytes());
+            out.extend_from_slice(nb);
+            let cb = cwd.as_bytes();
+            out.extend_from_slice(&(cb.len() as u32).to_be_bytes());
+            out.extend_from_slice(cb);
+        }
+        out
+    }
+
+    fn decode_state(data: &[u8]) -> Option<RestoreSnapshot> {
+        if data.len() < 12 || &data[0..4] != STATE_MAGIC {
+            return None;
+        }
+        let count = u32::from_be_bytes(data[4..8].try_into().ok()?) as usize;
+        if count > MAX_STATE_SESSIONS {
+            return None;
+        }
+        let aidx = u32::from_be_bytes(data[8..12].try_into().ok()?);
+        let mut pos = 12usize;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            if pos + 4 > data.len() {
+                return None;
+            }
+            let nlen = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+            pos += 4;
+            if nlen > 4096 || pos + nlen > data.len() {
+                return None;
+            }
+            let name = String::from_utf8_lossy(&data[pos..pos + nlen]).into_owned();
+            pos += nlen;
+            if pos + 4 > data.len() {
+                return None;
+            }
+            let clen = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+            pos += 4;
+            if clen > 65536 || pos + clen > data.len() {
+                return None;
+            }
+            let cwd = String::from_utf8_lossy(&data[pos..pos + clen]).into_owned();
+            pos += clen;
+            entries.push((name, cwd));
+        }
+        let active = if aidx == u32::MAX { None } else { Some(aidx as usize) };
+        Some(RestoreSnapshot { entries, active })
+    }
+
+    fn refresh_session_cwds(&mut self) {
+        let sids: Vec<u32> = self.order.clone();
+        for sid in sids {
+            if let Some(sess) = self.sessions.get_mut(&sid) {
+                let path = describe_path(sess);
+                if !path.is_empty() {
+                    sess.cwd = path;
+                }
+            }
+        }
+    }
+
+    fn persist_state(&mut self) {
+        if !self.restore_enabled || self.state_frozen {
+            return;
+        }
+        if self.sessions.is_empty() && self.preserved.is_empty() {
+            return;
+        }
+        self.refresh_session_cwds();
+        let data = self.encode_state();
+        if data == self.last_saved {
+            return;
+        }
+        let tmp = self.state_file.with_extension(format!("state.tmp.{}", std::process::id()));
+        let ok = (|| -> io::Result<()> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&data)?;
+            drop(f);
+            fs::rename(&tmp, &self.state_file)
+        })()
+        .is_ok();
+        if ok {
+            self.last_saved = data;
+        }
+    }
+
+    fn discard_snapshot(&mut self) {
+        if !self.restore_enabled {
+            return;
+        }
+        let _ = fs::remove_file(&self.state_file);
+        self.last_saved.clear();
+        self.preserved.clear();
+    }
+
+    fn maybe_discard_if_empty(&mut self) {
+        if self.sessions.is_empty() && self.preserved.is_empty() {
+            self.discard_snapshot();
+        }
+    }
+
+    fn preserve_session(&mut self, sid: u32) {
+        if !self.restore_enabled {
+            return;
+        }
+        let meta = self.sessions.get(&sid).map(|s| {
+            let mut cwd = describe_path(s);
+            if cwd.is_empty() {
+                cwd = s.cwd.clone();
+            }
+            (s.name.clone(), cwd)
+        });
+        if let Some(entry) = meta {
+            self.preserved.push(entry);
+        }
+    }
+
+    fn session_exited(&mut self, sid: u32, explicit: bool) {
+        if !explicit {
+            self.preserve_session(sid);
+        }
+        self.remove_session(sid, false);
+        if explicit {
+            self.maybe_discard_if_empty();
+        }
+    }
+
+    fn session_exit_from_pty(&mut self, sid: u32) {
+        let Some(pid) = self.sessions.get(&sid).map(|s| s.pid) else { return };
+        let mut status: libc::c_int = 0;
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let explicit = loop {
+            let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if r == pid {
+                break libc::WIFEXITED(status);
+            }
+            if r < 0 || Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        self.session_exited(sid, explicit);
+    }
+
+    fn restore_initial(&mut self, snap: RestoreSnapshot) {
+        let home = home_dir().to_string_lossy().into_owned();
+        let mut sids = Vec::new();
+        for (name, saved_cwd) in snap.entries {
+            let cwd = if !saved_cwd.is_empty() && Path::new(&saved_cwd).is_dir() {
+                saved_cwd
+            } else {
+                home.clone()
+            };
+            if let Ok(sid) = self.create_session(&name, &cwd, 24, 80) {
+                sids.push(sid);
+            }
+        }
+        if !sids.is_empty() {
+            let idx = snap.active.unwrap_or(0).min(sids.len() - 1);
+            self.last_active = Some(sids[idx]);
+            self.dirty = true;
+        }
+    }
+
     fn next_name(&self) -> String {
         let mut n = 1u32;
         loop {
@@ -305,12 +587,13 @@ impl Daemon {
             master,
             rows: rows.max(1),
             cols: cols.max(2),
-            _cwd: actual_cwd,
+            cwd: actual_cwd,
             history: History::new(history_limit()),
             outbuf: Vec::new(),
         };
         self.sessions.insert(sid, sess);
         self.order.push(sid);
+        self.dirty = true;
         Ok(sid)
     }
 
@@ -456,6 +739,7 @@ impl Daemon {
             client.active_id = Some(sid);
         }
         self.last_active = Some(sid);
+        self.dirty = true;
         self.resize_session(sid, rows, cols);
         let sessions_payload = if announce { Some(self.sessions_payload()) } else { None };
         if let Some(client) = self.clients.get_mut(&fd) {
@@ -489,6 +773,7 @@ impl Daemon {
         let Some(sess) = self.sessions.remove(&sid) else { return };
         let _ = fs::remove_file(state_dir().join(state_file_name(sid)));
         self.order.retain(|s| *s != sid);
+        self.dirty = true;
         unsafe {
             libc::close(sess.master);
         }
@@ -660,7 +945,7 @@ impl Daemon {
                 }
                 self.broadcast_output(sid, data);
             } else if n == 0 {
-                self.remove_session(sid, false);
+                self.session_exit_from_pty(sid);
                 return;
             } else {
                 let err = io::Error::last_os_error();
@@ -670,7 +955,7 @@ impl Daemon {
                 if err.raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
-                self.remove_session(sid, false);
+                self.session_exit_from_pty(sid);
                 return;
             }
         }
@@ -685,7 +970,7 @@ impl Daemon {
             }
             let found = self.sessions.values().find(|s| s.pid == pid).map(|s| s.id);
             if let Some(sid) = found {
-                self.remove_session(sid, false);
+                self.session_exited(sid, libc::WIFEXITED(status));
             }
         }
     }
@@ -846,6 +1131,7 @@ impl Daemon {
                     let sid = u32::from_be_bytes(payload[0..4].try_into().unwrap());
                     if self.sessions.contains_key(&sid) {
                         self.remove_session(sid, true);
+                        self.maybe_discard_if_empty();
                     }
                 }
             },
@@ -858,11 +1144,19 @@ impl Daemon {
                         if let Some(sess) = self.sessions.get_mut(&sid) {
                             sess.name = unique;
                         }
+                        self.dirty = true;
                         self.queue_sessions_all();
                     }
                 }
             },
             C_SHUTDOWN => {
+                let preserve = payload.first().copied().unwrap_or(1) != 0;
+                if preserve {
+                    self.persist_state();
+                } else {
+                    self.discard_snapshot();
+                }
+                self.state_frozen = true;
                 let sids: Vec<u32> = self.order.clone();
                 for sid in sids {
                     self.remove_session(sid, true);
@@ -895,6 +1189,7 @@ impl Daemon {
                 match found {
                     Some((sid, name)) => {
                         self.remove_session(sid, true);
+                        self.maybe_discard_if_empty();
                         self.queue_client(
                             fd,
                             S_TEXT,
@@ -957,6 +1252,10 @@ impl Daemon {
 
         loop {
             if STOP_FLAG.swap(false, Ordering::SeqCst) {
+                if !self.sessions.is_empty() || !self.preserved.is_empty() {
+                    self.persist_state();
+                }
+                self.state_frozen = true;
                 break;
             }
 
@@ -991,6 +1290,10 @@ impl Daemon {
                 if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
+                if !self.sessions.is_empty() || !self.preserved.is_empty() {
+                    self.persist_state();
+                }
+                self.state_frozen = true;
                 break;
             }
             if r > 0 {
@@ -1027,6 +1330,12 @@ impl Daemon {
             if SIGCHLD_FLAG.swap(false, Ordering::SeqCst) {
                 self.reap_children();
             }
+            let now = Instant::now();
+            if self.dirty || now >= self.next_persist {
+                self.persist_state();
+                self.dirty = false;
+                self.next_persist = now + Duration::from_secs(1);
+            }
             if self.sessions.is_empty() && self.clients.is_empty() {
                 break;
             }
@@ -1043,6 +1352,7 @@ pub fn run_daemon() -> i32 {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .mode(0o600)
         .open(&lock_path)
     {
@@ -1069,15 +1379,30 @@ pub fn run_daemon() -> i32 {
         return 1;
     }
 
-    let daemon = Daemon {
+    let own_key = instance_key();
+    let state_file = sessions_state_path(own_key.as_deref());
+    let restore_on = restore_enabled();
+    let restore = if restore_on { claim_restore_snapshot(&state_file) } else { None };
+
+    let mut daemon = Daemon {
         listener,
         sessions: HashMap::new(),
         order: Vec::new(),
         clients: HashMap::new(),
         next_id: 1,
         last_active: None,
+        state_file,
+        last_saved: Vec::new(),
+        preserved: Vec::new(),
+        state_frozen: false,
+        restore_enabled: restore_on,
+        dirty: false,
+        next_persist: Instant::now() + Duration::from_secs(1),
         _lock_file: lock_file,
     };
+    if let Some(snap) = restore {
+        daemon.restore_initial(snap);
+    }
     let code = daemon.run();
     let _ = fs::remove_file(&sock);
     code

@@ -42,6 +42,7 @@ pub const HELP: &str = "用法: tm [命令]
 
   tm              打开极简终端会话管理器
   tm new          新建并进入一个新会话
+  tm restore      恢复上次保存的会话
   tm ls           列出会话
   tm kill <名称>  删除会话
   tm --help       显示帮助
@@ -133,6 +134,13 @@ pub fn history_limit() -> usize {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| *v >= 1024)
         .unwrap_or(4 * 1024 * 1024)
+}
+
+pub fn restore_enabled() -> bool {
+    matches!(
+        env::var("TM_RESTORE").map(|v| v.to_ascii_lowercase()).as_deref(),
+        Ok("1" | "true" | "yes" | "on")
+    )
 }
 
 pub fn proc_stat_ppid_tpgid(pid: i32) -> Option<(i32, i32)> {
@@ -499,6 +507,7 @@ fn main() {
             "ls" => cli_list(),
             "kill" => cli_kill(args[2..].join(" ").trim()),
             "new" => client::run_client(true),
+            "restore" => client::run_client(false),
             other => {
                 eprintln!("未知命令: {other}\n");
                 eprint!("{HELP}");

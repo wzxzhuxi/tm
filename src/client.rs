@@ -14,6 +14,7 @@ use crate::*;
 
 static SIGNAL_WINCH: AtomicBool = AtomicBool::new(false);
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+static SIGNAL_HUP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_winch(_: libc::c_int) {
     SIGNAL_WINCH.store(true, Ordering::SeqCst);
@@ -21,6 +22,10 @@ extern "C" fn on_winch(_: libc::c_int) {
 
 extern "C" fn on_stop(_: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn on_hup(_: libc::c_int) {
+    SIGNAL_HUP.store(true, Ordering::SeqCst);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,10 +63,11 @@ fn is_ctrl_o_token(tok: &[u8]) -> bool {
 }
 
 fn is_terminal_reply(token: &[u8]) -> bool {
-    if token.starts_with(b"\x1b[") && token.len() >= 3 {
-        if matches!(*token.last().unwrap(), b'R' | b'n' | b'c' | b'y' | b'u') {
-            return true;
-        }
+    if token.starts_with(b"\x1b[")
+        && token.len() >= 3
+        && matches!(*token.last().unwrap(), b'R' | b'n' | b'c' | b'y' | b'u')
+    {
+        return true;
     }
     token.starts_with(b"\x1b]")
         || token.starts_with(b"\x1b_")
@@ -160,6 +166,7 @@ pub struct Client {
     popup_resized: bool,
     skip_history_once: bool,
     exit_on_signal: bool,
+    shutdown_preserve: bool,
     running: bool,
     replay: Option<ReplayState>,
     cleaned: bool,
@@ -187,6 +194,7 @@ impl Client {
             popup_resized: false,
             skip_history_once: false,
             exit_on_signal: false,
+            shutdown_preserve: false,
             running: true,
             replay: None,
             cleaned: false,
@@ -1227,7 +1235,7 @@ impl Client {
         unsafe {
             libc::signal(libc::SIGWINCH, on_winch as *const () as libc::sighandler_t);
             libc::signal(libc::SIGTERM, on_stop as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGHUP, on_stop as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGHUP, on_hup as *const () as libc::sighandler_t);
             libc::signal(libc::SIGINT, on_stop as *const () as libc::sighandler_t);
         }
     }
@@ -1238,8 +1246,11 @@ impl Client {
         }
         self.cleaned = true;
         self.clear_shell_state_link();
-        let mtype = if self.exit_on_signal { C_SHUTDOWN } else { C_DETACH };
-        self.send_msg(mtype, &[]);
+        if self.exit_on_signal {
+            self.send_msg(C_SHUTDOWN, &[u8::from(self.shutdown_preserve)]);
+        } else {
+            self.send_msg(C_DETACH, &[]);
+        }
         let _ = self.sock.shutdown(std::net::Shutdown::Both);
         let alt_leave = if self.popup.is_some() { "\x1b[?1049l" } else { "" };
         let seq = format!("{alt_leave}\x1b[0m\x1b[?25h\x1b[r\x1b[{};1H\r\n", self.rows);
@@ -1263,6 +1274,22 @@ impl Client {
                 break;
             }
             if SIGNAL_STOP.swap(false, Ordering::SeqCst) {
+                self.exit_on_signal = true;
+                self.shutdown_preserve = true;
+                self.running = false;
+                break;
+            }
+            if SIGNAL_HUP.swap(false, Ordering::SeqCst) {
+                // 关闭窗口通常只发 SIGHUP；系统关机可能同时发 SIGTERM，
+                // 短暂等待以区分“显式关闭终端”和“关机/重启”。
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while Instant::now() < deadline {
+                    if SIGNAL_STOP.swap(false, Ordering::SeqCst) {
+                        self.shutdown_preserve = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 self.exit_on_signal = true;
                 self.running = false;
                 break;
@@ -1554,6 +1581,7 @@ pub fn run_client(create_new: bool) -> i32 {
     let create_after_attach = create_new && query_has_sessions();
     SIGNAL_WINCH.store(false, Ordering::SeqCst);
     SIGNAL_STOP.store(false, Ordering::SeqCst);
+    SIGNAL_HUP.store(false, Ordering::SeqCst);
     let mut client = Client::new(sock);
     client.skip_history_once = create_after_attach;
     if let Err(e) = client.setup_terminal() {

@@ -35,7 +35,9 @@
 
 ## 特性
 
-- 每个终端窗口独立实例（按 Alacritty 窗口 ID 隔离），关闭窗口后会话随实例结束
+- 每个终端窗口独立实例（按 Alacritty 窗口 ID 隔离），多窗口互不干扰
+- 可选会话自动恢复（默认关闭，`TM_RESTORE=1` 开启）：会话列表（名称、路径、顺序、当前会话）自动保存；非显式退出后再次打开终端（或 `tm restore`）会自动恢复为新 shell（运行中的进程不保留）
+- 开启恢复后只有显式退出才删除快照：shell `exit` 正常退出、关闭终端窗口、`Ctrl+T x`、`tm kill`；其余情况（关机/重启、强杀、shell 被信号终止、异常退出）全部保留快照等待恢复
 - 会话可新建、切换、重命名、关闭、分离；分离后继续在后台运行
 - 纯净全屏：不占额外行，终端内容占满整个窗口
 - 保留原始 ANSI 序列（真彩色、Unicode/宽字符、Kitty 图片协议等）
@@ -56,6 +58,7 @@ install -Dm755 target/release/tm ~/.local/bin/tm
 ```bash
 tm                 # 打开会话管理器（没有会话时自动新建）
 tm new             # 新建并进入一个会话
+tm restore         # 恢复上次保存的会话（需开启 TM_RESTORE）
 tm ls              # 列出会话
 tm kill <名称>     # 删除会话
 tm --help          # 查看帮助
@@ -93,6 +96,7 @@ tm --help          # 查看帮助
 | 变量 | 说明 |
 |---|---|
 | `TM_HISTORY_LIMIT` | 每会话输出历史字节数，默认 4 MiB |
+| `TM_RESTORE` | 设为 `1` 开启会话自动保存/恢复，默认关闭 |
 | `SHELL` | 新会话使用的 shell，默认 `/bin/zsh` |
 | `TM_INSTANCE` | 实例 ID，优先于 `ALACRITTY_WINDOW_ID` |
 | `ALACRITTY_WINDOW_ID` | 在 Alacritty 中运行时用作实例 ID |
